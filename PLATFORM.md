@@ -56,6 +56,8 @@ GCC's AArch64 `-mcpu` selects both the architecture extensions and the tuning [5
 
 **Proposed starting CFLAGS, not a measured tune:** `-march=armv9-a -mtune=cortex-a510`. Armv9-A is the baseline those four `compatible` strings belong to [7]. Tighten flags only after a device ticket prints the feature line from every CPU. **Untested on device. Open question: which of crypto, SVE, MTE, and I8MM are actually implemented on all eight cores of this part.**
 
+The binhost does not use that march. GCC defines `-march=armv9-a` as `armv8.5-a` plus `+sve` plus `+sve2` [54]. Shipping it would emit SVE2 while open question 3 is still open. The packages are built with `-O2 -pipe -march=armv8.2-a`. That is the Armv8.2-A baseline in the same table [54]. It does not add crypto, SVE, MTE, or I8MM. `-mtune=cortex-a510` is not applied. Final `-mcpu` tuning stays blocked on open question 3.
+
 ### GPU
 
 Store page: Adreno 740 at 680 MHz [1]. LineageOS wiki: Adreno 740 [2]. Mainline `sm8550.dtsi` node `gpu@3d00000` is `compatible = "qcom,adreno-43050a01", "qcom,adreno"` with a GMU `compatible = "qcom,adreno-gmu-740.1", "qcom,adreno-gmu"` [7]. The OPP table's top entry is 680 MHz, and the comment above it says speedbin support on A740 and newer is unfinished so only the lower frequencies are listed [7]. The shared board file sets `&gpu { status = "okay"; }` and `&gpu_zap_shader { firmware-name = "qcom/sm8550/a740_zap.mbn"; }` [9].
@@ -346,7 +348,7 @@ Phase 1 tickets are ordered. Each one is verifiable without the Pocket 6, except
 
 **P1-2. OpenRC stage root.** A pinned official aarch64 plain OpenRC stage3 (`stage3-arm64-openrc`, profile `default/linux/arm64/23.0`, not the desktop stage) plus a recorded snapshot produces a root filesystem. Done when the log records the stage tarball URL and SHA256 from a Gentoo mirror [37][64][65]. No device.
 
-**P1-3. Binhost.** crossdev or an aarch64 builder publishes one package, then Mesa with `video_cards_freedreno`, and a second container installs it with `emerge -G` without a compiler [35][36][40]. Done when that second container's log shows the install and no `gcc` invocation.
+**P1-3. Binhost.** A native arm64 builder publishes `sys-apps/pciutils` (it is not already in the stage), then Mesa with `video_cards_freedreno`, and a second job installs both with `emerge -G` and no compiler [35][36][40]. The builder is a GitHub-hosted `ubuntu-24.04-arm` runner. crossdev spends the job on a toolchain before Mesa, and qemu-user is several times slower than native on that runner, so neither is the build path. CFLAGS are `-O2 -pipe -march=armv8.2-a` until open question 3 is answered [54]. Global USE is `-systemd elogind`. Mesa 26.2.7 has neither of those flags; `vulkan` plus `VIDEO_CARDS=freedreno` is what turns on Turnip, and `llvm` stays off. Done when the install job's log shows the binary install and no compiler invocation. Binpkg signing is not part of this ticket.
 
 **P1-4. Kernel and DTB.** CI builds `Image`, modules, and `qcs8550-retroidpocket-rp6.dtb` from a pinned tree. The overlay patch must attach the internal panel and the two back paddles, and it must record the compatible-string choice (`retroidpocket,rp6-panel` versus ROCKNIX's `vtdr6130,rp6`) [11][17]. Gamepad `compatible` stays an open question until the included dtsi is quoted in the commit message. Done when the CI artifact contains those three outputs and the patch header lists the still-open nodes. QEMU does not load this DTB. **Untested on device.**
 
