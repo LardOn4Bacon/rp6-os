@@ -21,7 +21,7 @@ jobs:
       - name: Install zstd
         run: sudo apt-get update && sudo apt-get install -y zstd
 
-      - name: Build aarch64 systemd root
+      - name: Build aarch64 OpenRC root
         env:
           WORK_DIR: ${{ runner.temp }}/rp6-os-stage-root
         run: python3 scripts/build_stage_root.py
@@ -37,9 +37,9 @@ jobs:
       - name: Upload rootfs artifact
         uses: actions/upload-artifact@v4
         with:
-          name: stage-root-arm64-systemd
+          name: stage-root-arm64-openrc
           path: |
             stage-out/rootfs-manifest.txt
-            stage-out/rp6-os-arm64-systemd-rootfs.tar.zst
+            stage-out/rp6-os-arm64-openrc-rootfs.tar.zst
           if-no-files-found: error
           compression-level: 0

@@ -1,6 +1,6 @@
 # Retroid Pocket 6 platform notes
 
-Research date: 2026-12-07. Snapshot of mainline used below: Linux `v7.4-rc6`. ROCKNIX files were read from the `next` branch on that date. **Nothing here has been run on the device. Every item that would execute on the device owner's Pocket 6 is untested on device.**
+Research date: 2026-12-07. Snapshot of mainline used below: Linux `v7.4-rc6`. ROCKNIX files were read from the `next` branch on that date. The first draft of this file selected systemd. On 2026-12-07 the device owner chose OpenRC. [Init system](#init-system) and the phase 1 tickets record that choice. **Nothing here has been run on the device. Every item that would execute on the device owner's Pocket 6 is untested on device.**
 
 This file is the hardware and packaging contract for rp6-os. A factual sentence ends with a source number. The URL for that number is in [Sources](#sources). Where two sources disagree, both are cited and the disagreement is marked **unverified** or **open question**. Marketing names are not treated as a core list for `-mcpu`.
 
@@ -147,6 +147,8 @@ What OpenABL will boot, from drives allowed by its boot-source setting [25]:
 4. extlinux.conf.
 5. `\EFI\BOOT\BOOTAA64.EFI` (GRUB, systemd-boot, or any EFI loader).
 
+Phase 1 puts GRUB in that path. The rollback counter is a GRUB environment block on the ESP, described in [Rollback](#rollback-without-touching-internal-storage).
+
 It also documents systemd automatic boot assessment (`name+3.conf`) and the Boot Loader Interface variables [25][28]. Settings, including the chosen device model, are stored in the last 4 KiB of the `misc` partition [25]. Updating OpenABL writes `abl` on the inactive slot, then the active slot [25].
 
 ### What Armada and ROCKNIX actually write
@@ -171,16 +173,28 @@ KettleLinux's note says there is no public habit of U-Boot on this SoC for Retro
 
 ## Rollback without touching internal storage
 
-OpenABL's boot counter follows systemd's Automatic Boot Assessment and stores menu settings in `misc` [25][28]. Using it violates the internal-storage rule. systemd-boot's own counter also wants EFI variables [28]. OpenABL's README says Linux only reaches UEFI variables through `qcom_qseecom_uefisecapp`, and that XBL is missing runtime services on some chips [25]. **Whether stock ABL persists `SetVariable` is unverified.**
+OpenABL's boot counter follows systemd's Automatic Boot Assessment and stores menu settings in `misc` [25][28]. Using it violates the internal-storage rule. systemd-boot's own counter also wants EFI variables [28]. OpenABL's README says Linux only reaches UEFI variables through `qcom_qseecom_uefisecapp`, and that XBL is missing runtime services on some chips [25]. **Whether stock ABL persists `SetVariable` is unverified.** The phase 1 counter is a file on the SD card. It does not use systemd's Automatic Boot Assessment, systemd-boot's EFI variable, or OpenABL's counter in `misc`.
 
-The phase 1 mechanism therefore lives entirely on the SD card:
+The counter is a GRUB environment block on the SD card's ESP. GRUB is `\EFI\BOOT\BOOTAA64.EFI`, which OpenABL chainloads [25]. The block is a preallocated 1024-byte file. GRUB loads it with `load_env` and writes it with `save_env` [77]. Linux edits the same file with `grub-editenv` [78]. The manual says not to assume the default path, so this image passes the path and keeps the file at `\EFI\BOOT\grubenv` on the ESP. The variables are `boot_slot` (`a` or `b`) and `boot_counter` (a small integer). They stay short. The block is 1024 bytes and is not storage for a kernel command line [77].
+
+GRUB's script runs before it loads the kernel:
+
+- If `boot_counter` is already 3, set `boot_slot` to the other slot, set `boot_counter` to 0, `save_env`, and boot that slot.
+- Otherwise add one to `boot_counter`, `save_env`, and boot `boot_slot`.
+
+When the Gamescope session is up, an OpenRC service runs `grub-editenv` and sets `boot_counter` back to 0. A slot that never reaches the session is tried three times, and the next boot selects the other slot. The updater writes the inactive slot, points `boot_slot` at it, sets `boot_counter` to 0, and reboots.
+
+The manual only provides this file on a plain disk, on a filesystem that does not checksum blocks, and when GRUB is using BIOS or EFI disk access [77]. The phase 1 ESP is FAT on the SD card's GPT, and OpenABL chainloads GRUB as an EFI binary, so the disk access is EFI's. **That `save_env` commits on this firmware is untested on device.** If it does not, a tiny EFI helper rewrites the same preallocated file. The counter still does not move into EFI variables or into `misc`.
+
+Stock GRUB will not maintain a separate counter file. It does not create ordinary files, so a bug in the loader cannot corrupt the filesystem [77]. The environment block is the counter because `save_env` can already update it [77]. GRUB increments it at boot. The Gamescope session, started by OpenRC, clears it with `grub-editenv` [78].
+
+The rest of the layout:
 
 - GPT: ESP (FAT), root slot A, root slot B, and a data partition for Steam libraries if he wants games off the root slots.
-- The ESP holds the loader, both slots' boot entries, and a small counter file.
-- The initramfs, which is on the SD card, increments the counter before `switch_root`. A slot that reaches the Gamescope session clears the counter. A slot that does not, three boots in a row, causes the loader to select the other slot.
-- The updater writes the inactive slot, points the next boot at it, and reboots. Failure returns to the previous slot. No `abl`, `misc`, `boot_a`, or userdata write.
+- The ESP holds GRUB, `grubenv`, both slots' boot entries, and the DTB the loader passes.
+- Failure returns to the previous slot. No `abl`, `misc`, `boot_a`, or userdata write.
 
-This is a design, cited against the constraints in [25] and [28]. **Untested on device.** It does not brick internal Android, because it never writes it. A bad SD image is recovered by rewriting the card in a PC.
+This is a design, cited against the constraints in [25], [28], and [77]. **Untested on device.** It does not brick internal Android, because it never writes it. A bad SD image is recovered by rewriting the card in a PC.
 
 ## Firmware and licenses
 
@@ -236,7 +250,7 @@ Gentoo packaging, checked 2026-12-07:
 | Steam client | `packages.gentoo.org` has no `games-util/steam-launcher` (HTTP 404). The Gentoo wiki installs `games-util/steam-launcher` from the steam-overlay and talks about `abi_x86_32` [39] | That is the x86 client instructions. It is the wrong client. Download Valve's arm64 manifest instead [48] |
 | FEX | No `app-emulation/fex` on `packages.gentoo.org` (HTTP 404). A third-party overlay index lists `app-emulation/FEX` in the asahi overlay, arm64, MIT [44]. Upstream is MIT [45] | Overlay ebuild, or a copy of the asahi ebuild. Do not translate the Steam client with Box64 |
 | Box64 | No `app-emulation/box64` on `packages.gentoo.org` (HTTP 404). Upstream is MIT [62] | Keep as a documented fallback if a single title fails under FEX. Not the phase 1 path |
-| Gamescope | `gui-wm/gamescope` 3.17.1 is `~amd64`. arm64 is not keyworded. USE flags include `pipewire` and `systemd`. License BSD-2 [41]. Upstream is Valve's Gamescope [57] | Keyword it in the project overlay. Armada ships an `ogc` Gamescope [23]. If stock Gamescope fails to build or to pace the panel, import the patches they already publish rather than writing new ones |
+| Gamescope | `gui-wm/gamescope` 3.17.1 is `~amd64`. arm64 is not keyworded. IUSE includes `pipewire` and `systemd`. `systemd` is off unless turned on. The ebuild says systemd detection is automagic [76]. License BSD-2 [41]. Upstream is Valve's Gamescope [57] | Keyword it in the overlay. Build with `USE="-systemd pipewire"` so `sys-apps/systemd` is not a dependency. The OpenRC seat is elogind [67][73]. Armada ships an `ogc` Gamescope [23]. If the stock build fails or cannot pace the panel, import the patches they already publish |
 | Mesa | `media-libs/mesa` 26.2.7 is stable on arm64. `video_cards_freedreno` is a USE expand [40] | This is the Turnip/Freedreno package. Build it in CI with that USE |
 | DXVK, VKD3D-Proton | Stable ebuilds are keyworded amd64 and x86, and arm64 is explicitly `-arm64` [42][43] | Those ebuilds produce Windows DLLs for a system Wine. The Steam path does not need them in the host root. ARM64 Proton that the client downloads carries DXVK and VKD3D-Proton |
 
@@ -255,7 +269,7 @@ So "most of the library just works" is the acceptance bar for phase 2, not a des
 
 ## Session, wizard, updates
 
-Gamescope is the session [41][57]. Steam's Big Picture UI inside that session is the home screen. RetroArch is launched from a Steam shortcut after the Steam path exists. There is no EmulationStation and no ES-DE.
+Gamescope is the session [41][57]. Steam's Big Picture UI inside that session is the home screen. Under OpenRC that session is started by greetd, with elogind holding the seat. See [Init system](#init-system). RetroArch is launched from a Steam shortcut after the Steam path exists. There is no EmulationStation and no ES-DE.
 
 The first-boot wizard is a program we have to write. Nothing retrieved in Gentoo or Armada is a controller-only Wi-Fi and storage wizard we can drop in unchanged. Armada's guide sends the user through Steam's own language, Wi-Fi, and sign-in screens [20]. That covers sign-in once the network exists. It does not cover "no terminal, and the image has never seen this Wi-Fi". The wizard is a Gamescope client, reads the controller, writes NetworkManager profiles, then hands off to Steam. Storage choice is "SD data partition" versus "keep games on the root slot", both on the card. It must not offer an internal-install option.
 
@@ -272,7 +286,7 @@ What already matches:
 - aarch64 stage3 exists and Catalyst builds stages [37].
 - crossdev is the documented way to build for another tuple [35]. The device never runs a compiler. CI does.
 - Binary packages and `PORTAGE_BINHOST` are documented [36]. `emerge -G` on a throwaway root is the test that the device would not compile.
-- systemd is a supported profile [38].
+- OpenRC is the init in the pinned arm64 stage3, profile `default/linux/arm64/23.0` [64][65]. Gentoo's systemd profile still exists and is not the profile this root uses [38].
 - Mesa with freedreno is keyworded arm64 [40].
 
 What is a bad fit, and the smallest change:
@@ -289,9 +303,38 @@ What is a bad fit, and the smallest change:
 
 ## Init system
 
-**Use systemd.**
+**Use OpenRC.** The device owner chose it on 2026-12-07. The root is the official plain stage `stage3-arm64-openrc-20261206T234605Z`, profile `default/linux/arm64/23.0` [65]. The same autobuild also publishes `stage3-arm64-desktop-openrc` (673304624 bytes, 642 MiB) against the plain stage (247810820 bytes, 236 MiB) [65]. The handbook recommends a desktop stage for a graphical desktop because that tarball already contains llvm, rust-bin, and desktop USE flags [64]. This image is Gamescope and Steam, not an X, GTK, or Qt desktop. The desktop profile turns those on, plus cups, elogind, bluetooth, vulkan, and a codec set [75]. Building Mesa and the later stack with that profile would compile the desktop flags into every package. elogind and the session flags are set on the packages that need them, in the binhost, not inherited from the desktop target.
 
-Gentoo supports OpenRC and systemd [38]. The session we are copying is a systemd session: Armada is Fedora bootc [22], Gamescope's Gentoo ebuild has a `systemd` USE flag [41], and the boot-counting spec we have to implement beside is systemd's [28]. NetworkManager and PipeWire are already how Armada's release notes describe the image [23]. OpenRC would mean writing the Gamescope session, the user bus, and the rollback integration with no upstream unit to start from. That is the larger change. OpenRC is not selected.
+On Gentoo, OpenRC is started by sysvinit [66]. This stage matches that: PID 1 is sysvinit's `/usr/bin/init` (the merged-usr path of `/sbin/init`), and `/etc/inittab` runs `/sbin/openrc` for sysinit, boot, and default. The package is OpenRC 0.64.4. `openrc-init` is installed and can replace sysvinit later; this pin does not. There is no `/usr/lib/systemd/systemd`. `sys-apps/systemd-utils` is in the stage for udev and tmpfiles. That package is not systemd as init.
+
+### Seat, session, and the services around Steam
+
+elogind is systemd's logind, packaged so a machine without systemd can still track seats and sessions [67]. The global USE line for packages that have the choice is `elogind -systemd` [67]. elogind goes in the boot runlevel, before any login, which is the configuration the wiki says is required for poweroff, reboot, and suspend to work from a session [67]. A PAM login is what activates the session. The login program, and greetd, have to be built with PAM or elogind never sees the seat [67]. Once the session exists, elogind provides `XDG_RUNTIME_DIR` and `XDG_SEAT` [67].
+
+Gamescope's ebuild has no elogind USE flag. It has a systemd USE flag that is off unless requested, and the ebuild says the systemd dependency is automagic [76]. The OpenRC build uses `-systemd`. A Wayland compositor on OpenRC gets its seat from libseat's logind backend, which is elogind; that is the requirement Gentoo documents for Sway, and Gamescope is started the same way [73]. seatd is the other backend Sway documents [73]. This project uses elogind, because the same daemon also does suspend and the runtime directory. seatd does not.
+
+PipeWire needs a D-Bus session bus. Off a desktop profile it also needs elogind on WirePlumber [68]. OpenRC 0.60 and later has user services, and they require `XDG_RUNTIME_DIR`, which elogind sets at login [66]. This stage's OpenRC is 0.64.4, so that support is present. PipeWire, its PulseAudio compatibility daemon, and WirePlumber are user services in the user's default runlevel [68]. System `media-sound/pulseaudio` does not also run [68].
+
+Bluetooth is `net-wireless/bluez`, OpenRC service `bluetooth` in the default runlevel, with the global `bluetooth` USE flag [71]. The firmware rule is unchanged: no blob is committed.
+
+NetworkManager is an OpenRC service, `rc-update add NetworkManager default`, and it must be the only network service. netifrc and dhcpcd do not stay in the default runlevel beside it [69]. Its ebuild has separate `elogind` and `systemd` USE flags. The build is `elogind -systemd` [69]. The first-boot wizard writes NetworkManager profiles, so NetworkManager is the service the image runs. iwd is the smaller OpenRC Wi-Fi daemon (`rc-update add iwd default`) [70]. Moving to iwd would mean the wizard writes iwd network files instead. That switch is not part of this decision.
+
+### Starting Gamescope with no systemd user unit
+
+Two documented ways start a session on this stage:
+
+1. greetd. On OpenRC it is the `display-manager` service from `gui-libs/display-manager-init`, in the default runlevel, with `DISPLAYMANAGER="greetd"` [72]. Autologin is a `default_session` whose `user` is the games user and whose `command` is the session, wrapped in `dbus-run-session` [72][74]. There is no greeter UI. The machine is controller-only. The command is Gamescope running Steam's Big Picture UI.
+2. agetty. sysvinit is PID 1, so an `/etc/inittab` line can run `agetty --autologin` on tty1 [79]. OpenRC also has its own agetty service when inittab is not managing that tty [80]. `--autologin` passes `-f username` to `/bin/login` [79]. The login still has to be built with PAM, or elogind does not track the session [67].
+
+P1-6 implements greetd. The agetty line is the fallback if greetd is the wrong shape for a kiosk that never draws a greeter. Neither path is a systemd user unit.
+
+### Suspend
+
+Suspend, reboot, and poweroff from the session go through elogind's loginctl [67]. The daemon has to already be running in the boot runlevel [67]. What this handheld actually does in suspend is still [open question 15](#open-questions): ROCKNIX documents a fake suspend, and Holodor's notes claim `s2idle` [16][50]. elogind is the userspace that would request it. **Untested on device.**
+
+### Rollback
+
+The A/B counter does not use systemd's Automatic Boot Assessment [28]. It is the GRUB environment block on the ESP, cleared by an OpenRC service when Gamescope is up. See [Rollback](#rollback-without-touching-internal-storage).
 
 ## Ticket plan
 
@@ -301,7 +344,7 @@ Phase 1 tickets are ordered. Each one is verifiable without the Pocket 6, except
 
 **P1-1. CI skeleton.** GitHub Actions runs `scripts/check_repo.py`. Done when a pull request runs that job and a committed `.mbn` would fail it. This repository's docs-only workflow is that skeleton. No compiler yet.
 
-**P1-2. systemd stage root.** Catalyst, or a pinned official aarch64 systemd stage3 plus a recorded snapshot, produces a root filesystem. Done when the log records the stage tarball URL and SHA256 from a Gentoo mirror [37][38]. No device.
+**P1-2. OpenRC stage root.** A pinned official aarch64 plain OpenRC stage3 (`stage3-arm64-openrc`, profile `default/linux/arm64/23.0`, not the desktop stage) plus a recorded snapshot produces a root filesystem. Done when the log records the stage tarball URL and SHA256 from a Gentoo mirror [37][64][65]. No device.
 
 **P1-3. Binhost.** crossdev or an aarch64 builder publishes one package, then Mesa with `video_cards_freedreno`, and a second container installs it with `emerge -G` without a compiler [35][36][40]. Done when that second container's log shows the install and no `gcc` invocation.
 
@@ -309,13 +352,13 @@ Phase 1 tickets are ordered. Each one is verifiable without the Pocket 6, except
 
 **P1-5. SD image layout.** A GPT image with an ESP, `\EFI\BOOT\BOOTAA64.EFI`, slot A, slot B, and the DTB. The image contains no ABL ELF. The build does not call fastboot. Done when a host-side test mounts the ESP and checks those paths. **Untested on device.**
 
-**P1-6. Gamescope and Steam userspace.** systemd unit starts Gamescope [41]. A fetch script knows Valve's `steam_client_linuxarm64` manifest [48]. FEX and an x86-64 rootfs are installed [45][46]. No Box64 on the default path. No ES-DE, no EmulationStation. Done when the root's package list and unit files match that, and CI can skip the Valve download by using a fixture. **Untested on device.**
+**P1-6. Gamescope and Steam userspace.** greetd, an OpenRC service, autologins and starts Gamescope [72][74]. elogind is in the boot runlevel [67]. PipeWire and WirePlumber are OpenRC user services [68]. NetworkManager and BlueZ are OpenRC services [69][71]. Gamescope is built with `USE="-systemd pipewire"` [76]. A fetch script knows Valve's `steam_client_linuxarm64` manifest [48]. FEX and an x86-64 rootfs are installed [45][46]. No Box64 on the default path. No ES-DE, no EmulationStation. Done when the root's package list and OpenRC service list match that, and CI can skip the Valve download by using a fixture. **Untested on device.**
 
-**P1-7. QEMU boot.** `qemu-system-aarch64 -M virt` with AAVMF boots the image to a systemd target that writes a ready marker. Gamescope needs a real DRM device and is not what this QEMU run has to display. Done when the CI log shows the marker. This does not test the panel, Turnip, or the Pocket 6 DTB.
+**P1-7. QEMU boot.** `qemu-system-aarch64 -M virt` with AAVMF boots the image to the OpenRC default runlevel. A service in that runlevel writes a ready marker. Gamescope needs a real DRM device and is not what this QEMU run has to display. Done when the CI log shows the marker. This does not test the panel, Turnip, or the Pocket 6 DTB.
 
 **P1-8. First-boot wizard.** A controller-driven UI (the test injects controller key codes) walks Wi-Fi, Steam sign-in handoff, and storage, in a dry-run mode with no shell. Done when that dry-run completes under QEMU or a VM. Real association is **untested on device.**
 
-**P1-9. One-button update and rollback.** The shortcut's command writes a deliberately bad slot B. The next boot lands on slot A because the ESP counter tripped. Done when that QEMU test passes and the image contains no internal-storage partition. **Untested on device.**
+**P1-9. One-button update and rollback.** The shortcut's command writes a deliberately bad slot B and points the ESP's GRUB environment block at it. The next boot lands on slot A because `boot_counter` in that block tripped [77][78]. The test does not use systemd-boot boot counting or EFI variables. Done when that QEMU test passes and the image contains no internal-storage partition. **Untested on device.**
 
 **P1-10. RetroArch.** RetroArch is installed and a Steam shortcut file launches it. ES-DE is absent. Done when the shortcut file is in the image and a CI test resolves it. **Untested on device.** Main-tree Gentoo package pages for RetroArch returned HTTP 404 on 2026-12-07 (`games-emulation/retroarch` and `app-emulation/retroarch`), so the ebuild lives in the overlay until a main-tree ebuild is found. **Open question where Gentoo currently ships it.**
 
@@ -439,3 +482,20 @@ Retrieved 2026-12-07 unless the title says otherwise.
 61. Liliputing, Pocket 6 announcement, storage line that conflicts with the store page. <https://liliputing.com/the-229-retroid-pocket-6-handheld-has-a-120-hz-amoled-display-snapdragon-8-gen-2/>
 62. box64 (MIT). <https://github.com/ptitSeb/box64>
 63. Armada issue 882, Pocket 6 bootloader upgrade to OpenABL. <https://github.com/armada-os/armada/issues/882>
+64. Gentoo Handbook, choosing a stage file (OpenRC, and the desktop-stage recommendation). The arm64 handbook has no stage chapter; this is the AMD64 chapter, and the arm64 autobuild uses the same stage names [65]. <https://wiki.gentoo.org/wiki/Handbook:AMD64/Installation/Stage>
+65. Gentoo arm64 autobuild `20261206T234605Z`, including `stage3-arm64-openrc` and `stage3-arm64-desktop-openrc`. <https://distfiles.gentoo.org/releases/arm64/autobuilds/20261206T234605Z/>
+66. Gentoo wiki, OpenRC. <https://wiki.gentoo.org/wiki/OpenRC>
+67. Gentoo wiki, elogind. <https://wiki.gentoo.org/wiki/Elogind>
+68. Gentoo wiki, PipeWire. <https://wiki.gentoo.org/wiki/PipeWire>
+69. Gentoo wiki, NetworkManager. <https://wiki.gentoo.org/wiki/NetworkManager>
+70. Gentoo wiki, iwd. <https://wiki.gentoo.org/wiki/Iwd>
+71. Gentoo wiki, Bluetooth. <https://wiki.gentoo.org/wiki/Bluetooth>
+72. Gentoo wiki, greetd. <https://wiki.gentoo.org/wiki/Greetd>
+73. Gentoo wiki, Sway. OpenRC seat notes (elogind or seatd, libseat). <https://wiki.gentoo.org/wiki/Sway>
+74. Gentoo wiki, COSMIC. The greetd autologin example (`default_session` user and command). <https://wiki.gentoo.org/wiki/COSMIC>
+75. Gentoo profile `profiles/targets/desktop/make.defaults`, read 2026-12-07. <https://gitweb.gentoo.org/repo/gentoo.git/tree/profiles/targets/desktop/make.defaults>
+76. Gentoo `gui-wm/gamescope/gamescope-3.17.1.ebuild`, read 2026-12-07. IUSE includes `systemd`; the ebuild says detection is automagic. <https://gitweb.gentoo.org/repo/gentoo.git/plain/gui-wm/gamescope/gamescope-3.17.1.ebuild>
+77. GNU GRUB manual, "The GRUB environment block" (preallocated 1024-byte file, `load_env` / `save_env`, plain disk and EFI). <https://www.gnu.org/software/grub/manual/grub/html_node/Environment-block.html>
+78. `grub-editenv(1)`, the Linux tool that edits a GRUB environment block. <https://manpages.debian.org/unstable/grub-common/grub-editenv.1.en.html>
+79. `agetty(8)`, `--autologin`. <https://man7.org/linux/man-pages/man8/agetty.8.html>
+80. OpenRC agetty guide. The OpenRC service that spawns agetty when inittab does not. <https://github.com/OpenRC/openrc/blob/master/agetty-guide.md>
