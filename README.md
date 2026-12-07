@@ -1,2 +1,9 @@
 # rp6-os
-Gentoo aarch64 OS for the Retroid Pocket 6 (SD-boot first, internal storage untouched)
+
+A lean Gentoo aarch64 system for the device owner's Retroid Pocket 6 (1080p, two rear buttons). The device does not compile. Images are cross-built in CI and published to a binhost. The first bootable image is an SD card. Internal storage stays untouched until phase 3, and only after an explicit approval.
+
+Steam and PC games are the product. The machine boots into a Gamescope session running Steam. RetroArch is a Steam shortcut. ES-DE is not part of this system.
+
+Hardware, boot chain, firmware rules, the Gentoo fit, and the ticket plan are in [PLATFORM.md](PLATFORM.md). Prior work and the no-blob rule are in [NOTICE.md](NOTICE.md).
+
+Nothing in this repository has been run on the Pocket 6.
