@@ -1,0 +1,84 @@
+name: binhost
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Native arm64, not crossdev and not qemu-user. Public repositories can
+# use the ubuntu-24.04-arm hosted runner (4 vCPU). crossdev would spend
+# the job building a toolchain before any package, and qemu-user is
+# several times slower on the same host. Mesa, Gamescope, and the Steam
+# dependencies are ordinary arm64 emerges this way.
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Relative links and blob guard
+        run: python3 scripts/check_repo.py
+
+      - name: Install zstd
+        run: sudo apt-get update && sudo apt-get install -y zstd
+
+      - name: Build GPKG binhost
+        env:
+          WORK_DIR: ${{ runner.temp }}/rp6-os-binhost
+        run: python3 scripts/binhost.py build
+
+      - name: Upload binhost
+        uses: actions/upload-artifact@v4
+        with:
+          name: binhost-arm64-openrc
+          path: ${{ runner.temp }}/rp6-os-binhost/out/binhost
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload stage root used by the builder
+        uses: actions/upload-artifact@v4
+        with:
+          name: binhost-stage-root
+          path: ${{ runner.temp }}/rp6-os-binhost/stage/out/rp6-os-arm64-openrc-rootfs.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload build manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: binhost-build-manifest
+          path: ${{ runner.temp }}/rp6-os-binhost/out/manifest.txt
+          if-no-files-found: error
+
+  install:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zstd
+        run: sudo apt-get update && sudo apt-get install -y zstd
+
+      - name: Download binhost
+        uses: actions/download-artifact@v4
+        with:
+          name: binhost-arm64-openrc
+          path: binhost
+
+      - name: Download stage root
+        uses: actions/download-artifact@v4
+        with:
+          name: binhost-stage-root
+          path: stage-root
+
+      - name: Install with emerge -G and no compiler
+        env:
+          WORK_DIR: ${{ runner.temp }}/rp6-os-binhost-install
+          BINHOST_DIR: ${{ github.workspace }}/binhost
+          ROOTFS: ${{ github.workspace }}/stage-root/rp6-os-arm64-openrc-rootfs.tar.zst
+        run: python3 scripts/binhost.py install
