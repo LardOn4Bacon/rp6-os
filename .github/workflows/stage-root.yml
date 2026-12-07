@@ -1,0 +1,45 @@
+name: stage-root
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  stage-root:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Relative links and blob guard
+        run: python3 scripts/check_repo.py
+
+      - name: Install zstd
+        run: sudo apt-get update && sudo apt-get install -y zstd
+
+      - name: Build aarch64 systemd root
+        env:
+          WORK_DIR: ${{ runner.temp }}/rp6-os-stage-root
+        run: python3 scripts/build_stage_root.py
+
+      # The rootfs stays out of the git checkout while it is built. Copy it
+      # into the workspace only for upload, after the blob guard has run.
+      - name: Collect artifact
+        run: |
+          mkdir -p stage-out
+          cp -a "${{ runner.temp }}/rp6-os-stage-root/out/." stage-out/
+          find stage-out -type f -printf '%s %p\n'
+
+      - name: Upload rootfs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-root-arm64-systemd
+          path: |
+            stage-out/rootfs-manifest.txt
+            stage-out/rp6-os-arm64-systemd-rootfs.tar.zst
+          if-no-files-found: error
+          compression-level: 0
