@@ -1,0 +1,14 @@
+name: docs
+
+on:
+  pull_request:
+  push:
+    branches: [main, "cursor/**"]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Relative links and blob guard
+        run: python3 scripts/check_repo.py
