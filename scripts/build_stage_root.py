@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Build the P1-2 aarch64 systemd root from a pinned official stage3.
+"""Build the P1-2 aarch64 OpenRC root from a pinned official stage3.
 
-Gentoo's weekly autobuild already publishes a signed systemd stage3. That
+Gentoo's weekly autobuild publishes a signed plain OpenRC stage3. That
 tarball is the root. Catalyst is what Release Engineering uses to produce
 it; running catalyst here would start from this same seed and rebuild
 world, so a second run would not land on the same bytes. This script
 checks the published signature and DIGESTS, unpacks the pinned Portage
 snapshot into var/db/repos/gentoo, and packs that tree.
+
+The stage's PID 1 is sysvinit. /etc/inittab hands boot to OpenRC. There
+is no usr/lib/systemd/systemd. systemd-utils (udev, tmpfiles) may be
+present; that is not systemd as init.
 
 Nothing here talks to a device. The aarch64 ELF is identified from its
 header. qemu-user is not required.
@@ -33,9 +37,14 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PINS_PATH = REPO / "build" / "pins.env"
 KEYS_PATH = REPO / "keys" / "gentoo-release.asc"
-ROOTFS_NAME = "rp6-os-arm64-systemd-rootfs.tar.zst"
+ROOTFS_NAME = "rp6-os-arm64-openrc-rootfs.tar.zst"
 MANIFEST_NAME = "rootfs-manifest.txt"
 AARCH64_MACHINE = 183
+EXPECTED_PROFILE = "default/linux/arm64/23.0"
+OPENRC_PATH = "usr/bin/openrc"
+PID1_PATH = "usr/bin/init"
+SYSTEMD_PID1 = "usr/lib/systemd/systemd"
+INITTAB_PATH = "etc/inittab"
 PIN_KEYS = (
     "STAGE_URL",
     "STAGE_SHA256",
@@ -387,13 +396,35 @@ def add_member(dest: tarfile.TarFile, member: tarfile.TarInfo, info: tarfile.Tar
     dest.addfile(info)
 
 
+def _is_pkg_contents(name: str, pkg_prefix: str) -> bool:
+    marker = "var/db/pkg/" + pkg_prefix
+    return name.startswith(marker) and name.endswith("/CONTENTS")
+
+
+def _vdb_obj(contents: bytes, paths: tuple[str, ...]) -> bool:
+    return any(f"obj {path} ".encode() in contents for path in paths)
+
+
+def _pkg_name(contents_path: str) -> str:
+    parts = contents_path.split("/")
+    if len(parts) < 2 or parts[-1] != "CONTENTS":
+        die(f"not a vdb CONTENTS path: {contents_path}")
+    return parts[-2]
+
+
 def copy_stage(dest: tarfile.TarFile, stage_path: Path) -> dict[str, object]:
     facts: dict[str, object] = {
         "profile_link": "",
         "os_release": "",
-        "systemd_path": "",
-        "systemd_prefix": b"",
-        "systemd_sha256": "",
+        "openrc_path": "",
+        "openrc_prefix": b"",
+        "openrc_sha256": "",
+        "openrc_pkg": "",
+        "pid1_path": "",
+        "pid1_prefix": b"",
+        "pid1_sha256": "",
+        "pid1_pkg": "",
+        "inittab": "",
         "stage_members": 0,
     }
     with tarfile.open(stage_path, mode="r:xz") as src:
@@ -402,6 +433,8 @@ def copy_stage(dest: tarfile.TarFile, stage_path: Path) -> dict[str, object]:
             normal = normalize(member.name)
             if normal == "var/db/repos/gentoo" or normal.startswith("var/db/repos/gentoo/"):
                 continue
+            if normal == SYSTEMD_PID1:
+                die("stage contains usr/lib/systemd/systemd; this pin is the OpenRC stage")
             reader: AuditReader | None = None
             extracted: io.BufferedIOBase | None = None
             if member.isreg() and normal == "usr/lib/os-release":
@@ -409,11 +442,26 @@ def copy_stage(dest: tarfile.TarFile, stage_path: Path) -> dict[str, object]:
                 if extracted is None:
                     die("no bytes for usr/lib/os-release")
                 reader = AuditReader(extracted, min(member.size, 100_000), False)
-            elif member.isreg() and normal == "usr/lib/systemd/systemd":
+            elif member.isreg() and normal in {OPENRC_PATH, PID1_PATH}:
                 extracted = src.extractfile(member)
                 if extracted is None:
-                    die("no bytes for usr/lib/systemd/systemd")
+                    die(f"no bytes for {normal}")
                 reader = AuditReader(extracted, 64, True)
+            elif member.isreg() and normal == INITTAB_PATH:
+                extracted = src.extractfile(member)
+                if extracted is None:
+                    die("no bytes for etc/inittab")
+                reader = AuditReader(extracted, min(member.size, 20_000), False)
+            elif member.isreg() and _is_pkg_contents(normal, "sys-apps/openrc-"):
+                extracted = src.extractfile(member)
+                if extracted is None:
+                    die(f"no bytes for {normal}")
+                reader = AuditReader(extracted, min(member.size, 200_000), False)
+            elif member.isreg() and _is_pkg_contents(normal, "sys-apps/sysvinit-"):
+                extracted = src.extractfile(member)
+                if extracted is None:
+                    die(f"no bytes for {normal}")
+                reader = AuditReader(extracted, min(member.size, 200_000), False)
             elif member.isreg():
                 extracted = src.extractfile(member)
             elif member.issym() and normal == "etc/portage/make.profile":
@@ -421,11 +469,26 @@ def copy_stage(dest: tarfile.TarFile, stage_path: Path) -> dict[str, object]:
             add_member(dest, member, member, extracted, reader)
             if reader is not None and normal == "usr/lib/os-release":
                 facts["os_release"] = bytes(reader.prefix).decode("utf-8")
-            elif reader is not None and normal == "usr/lib/systemd/systemd":
-                facts["systemd_path"] = normal
-                facts["systemd_prefix"] = bytes(reader.prefix)
+            elif reader is not None and normal == OPENRC_PATH:
+                facts["openrc_path"] = normal
+                facts["openrc_prefix"] = bytes(reader.prefix)
                 assert reader.hasher is not None
-                facts["systemd_sha256"] = reader.hasher.hexdigest()
+                facts["openrc_sha256"] = reader.hasher.hexdigest()
+            elif reader is not None and normal == PID1_PATH:
+                facts["pid1_path"] = normal
+                facts["pid1_prefix"] = bytes(reader.prefix)
+                assert reader.hasher is not None
+                facts["pid1_sha256"] = reader.hasher.hexdigest()
+            elif reader is not None and normal == INITTAB_PATH:
+                facts["inittab"] = bytes(reader.prefix).decode("utf-8", "replace")
+            elif reader is not None and _is_pkg_contents(normal, "sys-apps/openrc-"):
+                # Merged-usr stores the file at usr/bin/openrc. The vdb still
+                # records the /sbin path the ebuild installed.
+                if _vdb_obj(bytes(reader.prefix), ("/sbin/openrc", "/usr/bin/openrc", "/bin/openrc")):
+                    facts["openrc_pkg"] = _pkg_name(normal)
+            elif reader is not None and _is_pkg_contents(normal, "sys-apps/sysvinit-"):
+                if _vdb_obj(bytes(reader.prefix), ("/sbin/init", "/usr/bin/init", "/bin/init")):
+                    facts["pid1_pkg"] = _pkg_name(normal)
             if int(facts["stage_members"]) % 20000 == 0:
                 print(f"stage members {facts['stage_members']}", flush=True)
     return facts
@@ -511,14 +574,30 @@ def assemble(stage_path: Path, snapshot_path: Path, rootfs_path: Path, pins: dic
             if not profile_path.startswith("var/db/repos/gentoo/profiles/"):
                 die(f"profile symlink does not land in the gentoo repo: {link}")
             profile = profile_path.split("profiles/", 1)[1]
-            if "/systemd" not in f"/{profile}":
-                die(f"profile is not systemd: {profile}")
+            if profile != EXPECTED_PROFILE:
+                die(f"profile is {profile}, want {EXPECTED_PROFILE}")
+            if "/systemd" in f"/{profile}/":
+                die(f"profile is systemd: {profile}")
             release = os_release_fields(str(stage_facts["os_release"]))
             if release.get("ID") != "gentoo":
                 die(f"os-release ID is {release.get('ID')!r}")
-            machine = elf_machine(bytes(stage_facts["systemd_prefix"]))  # type: ignore[arg-type]
-            if machine != AARCH64_MACHINE:
-                die(f"usr/lib/systemd/systemd machine is {machine}, want {AARCH64_MACHINE}")
+            if stage_facts["openrc_path"] != OPENRC_PATH:
+                die("stage has no usr/bin/openrc")
+            if stage_facts["pid1_path"] != PID1_PATH:
+                die("stage has no usr/bin/init")
+            openrc_machine = elf_machine(bytes(stage_facts["openrc_prefix"]))  # type: ignore[arg-type]
+            if openrc_machine != AARCH64_MACHINE:
+                die(f"usr/bin/openrc machine is {openrc_machine}, want {AARCH64_MACHINE}")
+            pid1_machine = elf_machine(bytes(stage_facts["pid1_prefix"]))  # type: ignore[arg-type]
+            if pid1_machine != AARCH64_MACHINE:
+                die(f"usr/bin/init machine is {pid1_machine}, want {AARCH64_MACHINE}")
+            inittab = str(stage_facts["inittab"])
+            if "openrc" not in inittab:
+                die("etc/inittab does not hand off to openrc")
+            if not str(stage_facts["openrc_pkg"]).startswith("openrc-"):
+                die("sys-apps/openrc CONTENTS does not own /usr/bin/openrc")
+            if not str(stage_facts["pid1_pkg"]).startswith("sysvinit-"):
+                die("sys-apps/sysvinit CONTENTS does not own /usr/bin/init")
             snap = copy_snapshot(dest, snapshot_path, profile_path)
             if not snap["profile_seen"]:
                 die(f"snapshot has no {profile_path}")
@@ -536,7 +615,9 @@ def assemble(stage_path: Path, snapshot_path: Path, rootfs_path: Path, pins: dic
                 f"portage_snapshot_commit={commit}",
                 f"portage_snapshot_timestamp={snap['timestamp']}",
                 f"profile={profile}",
-                "init=systemd",
+                "init=openrc",
+                f"openrc_package={stage_facts['openrc_pkg']}",
+                f"pid1_package={stage_facts['pid1_pkg']}",
             ]
             payload = ("\n".join(pin_lines) + "\n").encode("utf-8")
             add_pin(dest, payload, stage_source_mtime(pins["STAGE_URL"]))
@@ -558,8 +639,12 @@ def assemble(stage_path: Path, snapshot_path: Path, rootfs_path: Path, pins: dic
         "profile_link": link,
         "os_release_id": release["ID"],
         "os_release_version": release.get("VERSION_ID", ""),
-        "systemd_path": str(stage_facts["systemd_path"]),
-        "systemd_sha256": str(stage_facts["systemd_sha256"]),
+        "openrc_path": str(stage_facts["openrc_path"]),
+        "openrc_sha256": str(stage_facts["openrc_sha256"]),
+        "openrc_package": str(stage_facts["openrc_pkg"]),
+        "pid1_path": str(stage_facts["pid1_path"]),
+        "pid1_sha256": str(stage_facts["pid1_sha256"]),
+        "pid1_package": str(stage_facts["pid1_pkg"]),
         "snapshot_timestamp": snap["timestamp"],
         "snapshot_commit": commit,
         "snapshot_members": snap["members"],
@@ -568,10 +653,11 @@ def assemble(stage_path: Path, snapshot_path: Path, rootfs_path: Path, pins: dic
     }
 
 
-def scan_rootfs(path: Path, required: set[str]) -> int:
+def scan_rootfs(path: Path, required: set[str], forbidden: set[str]) -> int:
     proc = subprocess.Popen(["zstd", "-dc", "-q", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdout is not None
     seen: set[str] = set()
+    banned: list[str] = []
     count = 0
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
@@ -581,12 +667,16 @@ def scan_rootfs(path: Path, required: set[str]) -> int:
                 normal = normal.rstrip("/")
                 if normal in required:
                     seen.add(normal)
+                if normal in forbidden:
+                    banned.append(normal)
     finally:
         proc.stdout.close()
         code = proc.wait()
     if code != 0:
         err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
         die(f"rootfs scan failed: {err.strip()}")
+    if banned:
+        die(f"rootfs contains {sorted(banned)}")
     missing = required - seen
     if missing:
         die(f"rootfs is missing {sorted(missing)}")
@@ -670,11 +760,14 @@ def build(work: Path) -> None:
         {
             "etc/rp6-os-stage-pin",
             "usr/lib/os-release",
-            "usr/lib/systemd/systemd",
+            "usr/bin/openrc",
+            "usr/bin/init",
+            "etc/inittab",
             "etc/portage/make.profile",
             "var/db/repos/gentoo/metadata/timestamp.chk",
             "var/db/repos/gentoo/metadata/timestamp.commit",
         },
+        {SYSTEMD_PID1},
     )
     rows = [
         ("stage_url", pins["STAGE_URL"]),
@@ -696,10 +789,15 @@ def build(work: Path) -> None:
         ("profile_link", built["profile_link"]),
         ("os_release_id", built["os_release_id"]),
         ("os_release_version", built["os_release_version"]),
-        ("init", "systemd"),
-        ("systemd_path", built["systemd_path"]),
-        ("systemd_elf", "aarch64"),
-        ("systemd_sha256", built["systemd_sha256"]),
+        ("init", "openrc"),
+        ("openrc_path", built["openrc_path"]),
+        ("openrc_elf", "aarch64"),
+        ("openrc_sha256", built["openrc_sha256"]),
+        ("openrc_package", built["openrc_package"]),
+        ("pid1_path", built["pid1_path"]),
+        ("pid1_elf", "aarch64"),
+        ("pid1_sha256", built["pid1_sha256"]),
+        ("pid1_package", built["pid1_package"]),
         ("rootfs_file", ROOTFS_NAME),
         ("rootfs_bytes", str(rootfs_bytes)),
         ("rootfs_sha256", rootfs_sha256),
@@ -719,7 +817,11 @@ def build(work: Path) -> None:
         "RP6_PORTAGE_SNAPSHOT_COMMIT": "portage_snapshot_commit",
         "RP6_PROFILE": "profile",
         "RP6_INIT": "init",
-        "RP6_SYSTEMD_ELF": "systemd_elf",
+        "RP6_OPENRC_ELF": "openrc_elf",
+        "RP6_OPENRC_PACKAGE": "openrc_package",
+        "RP6_PID1_PATH": "pid1_path",
+        "RP6_PID1_ELF": "pid1_elf",
+        "RP6_PID1_PACKAGE": "pid1_package",
         "RP6_ROOTFS_ARTIFACT": "rootfs_file",
         "RP6_ROOTFS_BYTES": "rootfs_bytes",
         "RP6_ROOTFS_SHA256": "rootfs_sha256",
@@ -745,7 +847,14 @@ def self_test() -> None:
     fields = os_release_fields("NAME='Gentoo'\nID='gentoo'\nVERSION_ID='2.18'\n")
     assert fields["ID"] == "gentoo"
     assert fields["VERSION_ID"] == "2.18"
-    assert normalize("./usr/lib/systemd/systemd") == "usr/lib/systemd/systemd"
+    assert normalize("./usr/bin/openrc") == "usr/bin/openrc"
+    assert _is_pkg_contents("var/db/pkg/sys-apps/openrc-0.64.4/CONTENTS", "sys-apps/openrc-")
+    assert _pkg_name("var/db/pkg/sys-apps/openrc-0.64.4/CONTENTS") == "openrc-0.64.4"
+    sample_vdb = b"obj /sbin/openrc abc 1\nobj /sbin/openrc-init def 2\nobj /sbin/init ghi 3\n"
+    assert _vdb_obj(sample_vdb, ("/sbin/openrc",))
+    assert _vdb_obj(sample_vdb, ("/sbin/init",))
+    assert not _vdb_obj(b"obj /sbin/openrc-init def 2\n", ("/sbin/openrc",))
+    assert not _is_pkg_contents("usr/bin/openrc", "sys-apps/openrc-")
     assert snapshot_dest("portage/metadata/timestamp.chk") == "var/db/repos/gentoo/metadata/timestamp.chk"
     assert snapshot_dest("portage") == "var/db/repos/gentoo"
     try:
@@ -781,7 +890,7 @@ def self_test() -> None:
         raise AssertionError("wrong primary was accepted")
     stamp = stage_source_mtime(
         "https://distfiles.gentoo.org/releases/arm64/autobuilds/"
-        "20261206T234605Z/stage3-arm64-systemd-20261206T234605Z.tar.xz"
+        "20261206T234605Z/stage3-arm64-openrc-20261206T234605Z.tar.xz"
     )
     expect = int(datetime(2026, 12, 6, 23, 46, 5, tzinfo=timezone.utc).timestamp())
     assert stamp == expect
@@ -789,7 +898,9 @@ def self_test() -> None:
     sample = "pub:-:4096:1:BB572E0E2D182910::::::::::\nfpr:::::::::13EBBDBEDE7A12775DFDB1BABB572E0E2D182910:\n"
     assert primary_fingerprints(sample) == ["13EBBDBEDE7A12775DFDB1BABB572E0E2D182910"]
     assert pins["SNAPSHOT_ID"] == "20261206"
-    assert pins["STAGE_SHA256"] == "3a3df780b4839c2d7c394b37d294546bc31adfb969ba7e8c44f248e081c0be02"
+    assert pins["STAGE_SHA256"] == "c1bf40f63dede198d419c0995c3fb62c70857efaf165c250a0ed6fc16fe5fafa"
+    assert EXPECTED_PROFILE == "default/linux/arm64/23.0"
+    assert "/systemd" not in f"/{EXPECTED_PROFILE}/"
     print("self-test ok", flush=True)
 
 
