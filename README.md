@@ -4,6 +4,6 @@ A lean Gentoo aarch64 system for Jhmaal Jackson's Retroid Pocket 6 (1080p, two r
 
 Steam and PC games are the product. The machine boots into a Gamescope session running Steam. RetroArch is a Steam shortcut. ES-DE is not part of this system.
 
-Hardware, boot chain, firmware rules, the Gentoo fit, and the ticket plan are in [PLATFORM.md](PLATFORM.md). Prior work and the no-blob rule are in [NOTICE.md](NOTICE.md).
+Hardware, boot chain, firmware rules, the Gentoo fit, and the ticket plan are in [PLATFORM.md](PLATFORM.md). Prior work and the no-blob rule are in [NOTICE.md](NOTICE.md). `scripts/build_stage_root.py` builds the pinned aarch64 systemd root from `build/pins.env`.
 
 Nothing in this repository has been run on the Pocket 6.
