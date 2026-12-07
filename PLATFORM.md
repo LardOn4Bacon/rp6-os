@@ -1,0 +1,441 @@
+# Retroid Pocket 6 platform notes
+
+Research date: 2026-12-07. Snapshot of mainline used below: Linux `v7.4-rc6`. ROCKNIX files were read from the `next` branch on that date. **Nothing here has been run on the device. Every item that would execute on Jhmaal Jackson's Pocket 6 is untested on device.**
+
+This file is the hardware and packaging contract for rp6-os. A factual sentence ends with a source number. The URL for that number is in [Sources](#sources). Where two sources disagree, both are cited and the disagreement is marked **unverified** or **open question**. Marketing names are not treated as a core list for `-mcpu`.
+
+Owner and target: Jhmaal Jackson's Retroid Pocket 6, the 1080p unit with two rear buttons. Which RAM option is in that unit was not in the sources below. **Open question.**
+
+## Product scope
+
+Decided 2026-12-07, and it overrides the earlier "ES-DE plus emulators, Steam beside them" sketch:
+
+1. Steam and PC games come first. The stack is Steam, FEX-Emu for x86 translation, Wine/Proton, and DXVK/VKD3D on Mesa Turnip. Box64 is a fallback to keep in mind, not the default path. The goal is that most of his Steam library runs. That is a goal. Current driver evidence does not support promising it. See [PC games](#pc-games-steam-fex-proton-turnip).
+2. Emulation is second and goes through RetroArch (the frontend and its cores). ES-DE is out.
+3. The machine boots into a Gamescope session with Steam as the home screen. RetroArch is a Steam shortcut. The UI is controller-only.
+4. First boot is a controller-driven wizard for Wi-Fi, Steam sign-in, and storage. No terminal.
+5. Updates are one button in a menu, with automatic rollback if the new slot does not reach the session. Defaults stay in the image so he does not edit config files.
+6. Phase 1 is an SD-card image. Internal storage, including `abl_a`, `abl_b`, `misc`, and Android userdata, is not written. Phase 3 is the first time an internal write is even eligible, and only after he explicitly approves a backup/restore procedure.
+
+## SoC, CPU, GPU, RAM
+
+### Names, and they do not all match
+
+| What a source calls the chip | Source |
+| --- | --- |
+| "8 Gen 2" | Retroid's store page [1] |
+| Dragonwing QCS8550 | LineageOS wiki [2] |
+| `qcom,qcs8550` and `qcom,sm8550` in `compatible` | Mainline board devicetree, `v7.4-rc6` [8] |
+| SM8550 | ROCKNIX device page and Armada's supported-device table [16][21] |
+| QCM8550, firmware `QCM8550.LA.1.0-00035-STD.PROD-2`, Android fingerprint `qti/kalama/kalama:13/.../RP606161519` | One-device report, stock firmware, CDSP unlock notes [29] |
+
+Qualcomm's QCS8550/QCM8550 brief says the modem is only on QCM8550 [3]. The mainline board file includes `qcs8550-ayntec-common.dtsi`, and that file deletes `remoteproc_mpss` and the modem memory reservations [9]. Linux is therefore being told this board has no modem subsystem. The Android firmware string in [29] still says QCM8550. **The orderable part (QCS8550 vs QCM8550 vs SM8550-AB) is unverified.** Kalama is the name in that fingerprint [29]. The Snapdragon 8 Gen 2 brief's part number line says SM8550-AB [4]. That brief is the phone part, not a photo of this board.
+
+### CPU cores
+
+Retroid's store page groups the cores as 1 GoldPlus at 3.2 GHz, 4 Gold at 2.8 GHz, 3 Silver at 2.0 GHz [1]. It does not name Cortex types. The Snapdragon 8 Gen 2 brief names the prime core as Arm Cortex-X3, then "4 Performance cores" and "3 Efficiency cores", and says the prime clock measures 3.1872 GHz [4]. The QCS8550/QCM8550 brief writes the middle cluster as "(2+2) Gold" at 2.8 GHz and also, elsewhere in the same brief, "1x Prime core, up to 3.36 GHz" [3]. **3.2 vs 3.36 vs 3.1872 is a conflict inside Qualcomm's own briefs. Unverified which fuse this handheld uses.**
+
+Ars Technica and Android Authority, from the 2022 launch, describe the 8 Gen 2 middle cluster as 2x Cortex-A715 plus 2x Cortex-A710, and the efficiency cluster as 3x Cortex-A510 [5][6]. Android Authority's table uses 3.19 GHz for the X3 [6]. Those articles are not a die shot of this board.
+
+The source to compile against is the mainline devicetree, because that is what the kernel's cpufreq and scheduler consume. In `sm8550.dtsi` at `v7.4-rc6` the CPUs are [7]:
+
+| CPU | `compatible` | `capacity-dmips-mhz` | Highest `opp-hz` in that CPU's table |
+| --- | --- | --- | --- |
+| `cpu@0`, `cpu@100`, `cpu@200` | `arm,cortex-a510` | 326 | 2016000000 |
+| `cpu@300`, `cpu@400` | `arm,cortex-a715` | 693 | 2803200000 (shared `cpu3` table) |
+| `cpu@500`, `cpu@600` | `arm,cortex-a710` | 693 | same `cpu3` table, top 2803200000 |
+| `cpu@700` | `arm,cortex-x3` | 1024 | 3187200000 |
+
+The 3.1872 GHz prime figure in the 8 Gen 2 brief [4] matches that last OPP. The store page's 3.2 / 2.8 / 2.0 GHz figures [1] are the rounded form of the same table. Runtime fuses can still cap a core below the OPP. **Untested on device.**
+
+Ars explains why the middle cluster is split: Cortex-X3 and Cortex-A715 are 64-bit only, and the A710 plus the refreshed A510 keep AArch32 so 32-bit apps still run [5]. ROCKNIX's SM8550 command line sets `allow_mismatched_32bit_el0` [18], which is the kernel knob for that mix. rp6-os userspace is aarch64. It does not need a 32-bit root. x86 games go through FEX, not through AArch32.
+
+### CFLAGS
+
+GCC's AArch64 `-mcpu` selects both the architecture extensions and the tuning [54]. A binary built `-mcpu=cortex-x3` has to run on the Cortex-A510s as well. ROCKNIX does set `TARGET_CPU="cortex-x3"` for aarch64, with an explicit flag mask `+fp16+crypto+i8mm+bf16+memtag+sm4+sha3+nosve+nosve2` [18]. That is their choice. Copying `-mcpu=cortex-x3` or the `memtag` bit before reading `/proc/cpuinfo` on this unit is how you ship an illegal instruction to a little core.
+
+**Proposed starting CFLAGS, not a measured tune:** `-march=armv9-a -mtune=cortex-a510`. Armv9-A is the baseline those four `compatible` strings belong to [7]. Tighten flags only after a device ticket prints the feature line from every CPU. **Untested on device. Open question: which of crypto, SVE, MTE, and I8MM are actually implemented on all eight cores of this part.**
+
+### GPU
+
+Store page: Adreno 740 at 680 MHz [1]. LineageOS wiki: Adreno 740 [2]. Mainline `sm8550.dtsi` node `gpu@3d00000` is `compatible = "qcom,adreno-43050a01", "qcom,adreno"` with a GMU `compatible = "qcom,adreno-gmu-740.1", "qcom,adreno-gmu"` [7]. The OPP table's top entry is 680 MHz, and the comment above it says speedbin support on A740 and newer is unfinished so only the lower frequencies are listed [7]. The shared board file sets `&gpu { status = "okay"; }` and `&gpu_zap_shader { firmware-name = "qcom/sm8550/a740_zap.mbn"; }` [9].
+
+Mesa's Gentoo package has a `video_cards_freedreno` USE expand, and Mesa 26.2.7 is keyworded stable on arm64 [40]. Freedreno is the Gallium/GL driver and Turnip is the Vulkan driver in that same Mesa tree. ROCKNIX's SM8550 options set `GRAPHIC_DRIVERS="freedreno"` and `VULKAN_SUPPORT="yes"` [18]. ROCKNIX's device page lists Freedreno for GL and Turnip for Vulkan [16].
+
+### RAM and storage
+
+Store page: LPDDR5x, 8 GB or 12 GB; UFS 3.1 128 GB; TF card slot; the 12 GB option is 12+128 GB, and the page says it is not 12+256 GB [1]. LineageOS wiki: 8/12 GB LPDDR5 (it does not say LPDDR5x), 128 GB UFS 3.1, SD up to 2 TB [2]. **LPDDR5 vs LPDDR5x is unverified.** A 2025 Liliputing piece said storage of 128 GB or 256 GB [61]. The store page contradicts the 256 GB figure [1]. Prefer the store page until someone reads the label on this unit.
+
+The QCS8550 brief lists LPDDR5/5x at 4200 MHz, four 16-bit channels, density up to 16 GB, and UFS 4.0 [3]. The 8 Gen 2 brief says the same memory ceiling and UFS 4.0 [4]. Those are SoC maxima. Retroid's page fits UFS 3.1 and at most 12 GB [1].
+
+The shared devicetree enables `&ufs_mem_hc` and `&ufs_mem_phy`, and enables `&sdhc_2` with `no-sdio`, `no-mmc`, and card detect on `pm8550` gpio 12 [9]. That is the kernel's description of internal UFS plus a microSD slot. **Untested on device.**
+
+## Board hardware
+
+The mainline Pocket 6 file is 120 lines and includes `qcs8550-ayntec-common.dtsi` [8][9]. Aaron Kling's cover letter says Retroid and AYN share Moorechip electrical designs for this SoC generation, and that the mainline submission leaves out anything mainline cannot drive yet: panels, RGB LEDs, and the built-in UART gamepad [12]. So a node in the shared file is "what the AYN-common submission describes", not a schematic traced on this handheld. Where ROCKNIX's board file adds a node, that is called out.
+
+### Display
+
+Store page: 5.5 inch AMOLED, 1080p, 120 Hz [1]. LineageOS wiki: 5.5 in, 1920x1080, 400 PPI, AMOLED, max 120 Hz [2]. No second resolution for the Pocket 6 showed up. The Pocket Nova is a different device.
+
+The panel driver in `v7.4-rc6` has a mode for `retroidpocket,rp6-panel`: 1080x1920, 120 Hz, 69 mm by 122 mm, 4 DSI lanes, RGB888, Display Stream Compression, non-continuous clock [11][14]. The binding text mirrored from v7.4-rc3 allows `retroidpocket,rp6-panel` as a fallback to `visionox,vtdr6130`, and lists Neil Armstrong (Linaro) as binding maintainer [15]. The cover letter for the board DT said panels were not part of that series [12]. The board file at `v7.4-rc6` still has no panel node. It only disables `&mdss_dsi1` and adds backlight and panel-rail regulators [8]. The shared file enables `&mdss_dsi1` with an empty `panel@0` and enables `&mdss_dp0` [9]. The Pocket 6 file then turns `dsi1` off [8]. **Mainline v7.4-rc6 will not light the internal panel, because nothing instantiates it. Open question: the driver exists and the board node does not.**
+
+ROCKNIX's board file, `next` on 2026-12-07, puts a panel on `&mdss_dsi0`, 4 data lanes, `rotation = <270>`, reset on TLMM gpio 133, compatible `"vtdr6130,rp6"` [17]. That compatible string is not the mainline one (`retroidpocket,rp6-panel`) [11]. **Open question which compatible the driver we ship must bind. Untested on device.**
+
+### Touch
+
+Mainline board file: `focaltech,ft5426` at I2C address 0x38 on `i2c_hub_3`, interrupt gpio 15, reset gpio 14, size 1080x1920, `touchscreen-swapped-x-y` [8]. The pinctrl it references is `ts_p_rst_default` / `ts_p_int_default`, and in the shared file those states are TLMM gpio 24 and gpio 25, while gpio 14 and 15 are the `ts_s_*` states [9]. **The GPIO numbers and the pinctrl names disagree. Open question. Untested on device.** ROCKNIX's board file also has `focaltech,ft5426` [17].
+
+### Audio
+
+Shared file: sound card `compatible = "qcom,sm8550-sndcard", "qcom,sm8450-sndcard"`, `model = "AYN-Odin2"`, speaker amps `awinic,aw88166` at I2C 0x34 and 0x35, headset codec `qcom,wcd9385-codec` [9]. The Pocket 6 file does not change that model string. It only sets both amps' `firmware-name` to `qcom/sm8550/retroidpocket/rp6/aw883xx_acf.bin` and points the ADSP at `qcom/sm8550/retroidpocket/rp6/adsp.mbn` plus `adsp_dtb.mbn` [8]. linux-firmware's `qcom/sm8550/` directory, as listed 2026-12-07, contains `SM8550-HDK-tplg.bin`, `SM8550-QRD-tplg.bin`, and `a740_zap.mbn` [32]. It does not contain an RP6 topology or the Awinic calibration. Retroid published an audioreach topology branch and an ALSA UCM branch; a news write-up of their October 2026 Discord post says audio needs both installed [30][31]. **The license on those Retroid repositories was not read in this pass. Open question. Do not vendor them until it is.**
+
+### Wi-Fi and Bluetooth
+
+Store page: Wi-Fi 7 and BT 5.3 [1]. LineageOS wiki: 802.11 a/b/g/n/ac/ax/be and Bluetooth 5.3 with A2DP and aptX HD [2]. The shared devicetree has a `qcom,wcn7850-pmu` node and a `wifi@0` under PCIe0 with `compatible = "pci17cb,1107"`, plus `qcom,wcn7850-bt` on `uart14` at 3.2 Mbaud [9]. linux-firmware WHENCE lists `ath12k/WCN7850/hw2.0/board-2.bin`, `amss.bin`, and `m3.bin` under the ath12k driver [32]. **Whether that generic `board-2.bin` contains this handheld's board id is an open question.** The Bluetooth NVM/rampatch filename is selected by the chip at runtime. **The exact file for this board was not pinned. Open question.**
+
+### Fan
+
+Shared file: `pwm-fan` on `&pm8550_pwm` channel 3, period 50000, 4 pulses per revolution, interrupt on TLMM gpio 13, `cooling-levels`, and thermal-zone `cooling-maps` that use that fan for CPU and GPU trips [9]. ROCKNIX's device page says the fan is managed by the kernel [16]. **Untested on device.** A userspace curve on top of this is a phase 2 knob, not a missing driver assumption.
+
+### Battery and charger
+
+Store page: 6000 mAh [1]. LineageOS wiki: non-removable Li-Po 6000 mAh [2]. The shared file has `qcom,sm8550-pmic-glink` and a USB-C connector with dual power role and dual data role, and it includes the PM8550B PMIC [9]. No capacity or gauge-IC compatible was in the nodes read. **The discrete fuel-gauge part number is an open question.** Charge behavior, bypass charging, and suspend current are **untested on device.**
+
+### Controls, rear buttons, haptics
+
+Shared file: volume-up on `pm8550` gpio 6, volume-down on `pon_resin`, power key on `pon_pwrkey` [9]. The mainline cover letter says the built-in UART gamepad is not in the submission [12]. The `v7.4-rc6` board file has no gamepad node [8].
+
+ROCKNIX's board file references `&gamepad` and sets `axis-range = <1024>`, and it adds gpio-keys "Back Paddle Left" (TLMM gpio 57, `BTN_Z`) and "Back Paddle Right" (TLMM gpio 58, `BTN_C`) [17]. The gamepad `compatible` is not in that board file, so it comes from a dtsi this pass did not quote. **Open question: which driver node `&gamepad` binds to.** The two rear buttons the project is aimed at are those two paddle GPIOs in ROCKNIX's DTS [17]. **Untested on device.**
+
+ROCKNIX also has a file `qcs8550-retroidpocket-rp6-top-dpad.dts` at commit `7dfbc53d` [19]. Its diff was not read. **Open question what the top-dpad file changes.** His unit's stick-versus-dpad layout is **unverified** until someone looks at the shell.
+
+Joystick RGB in ROCKNIX's file uses `heroic,htr3212` controllers [17]. The mainline cover letter excluded RGB LEDs [12]. They are absent from the `v7.4-rc6` board file [8].
+
+Haptics: no haptics node in the mainline board or shared file as read. A LineageOS vendor devicetree patch for this device sets `&pm8550b_haptics` with `qcom,vmax-mv = <1300>` and LRA waveform effects (click, double-click, tick, thud, pop, heavy click) [34]. Holodor's RP6 release notes claim LRA haptics [50]. **Mainline does not describe it. Untested on device.**
+
+### Video output
+
+No source read here describes an HDMI port. The shared file enables `&mdss_dp0` and wires the USB-C connector's SuperSpeed port to `&usb_dp_qmpphy_out` [9]. The QCS8550 brief lists DP 1.4 over USB-C [3]. The store page does not list video output [1]. A write-up of Retroid's kernel announcement includes USB-C DisplayPort in the working-feature list [30]. Holodor's release notes claim USB-C DisplayPort/HDMI video and audio [50]. **That the receptacle on this unit is actually wired for DP is unverified. Untested on device.**
+
+### Sleep
+
+ROCKNIX's device page points suspend at a "Fake Suspend" page [16]. Holodor's release notes claim reliable `s2idle` [50]. **Those conflict. Sleep/resume is an open question. Untested on device.**
+
+## Kernel and devicetree
+
+| Tree | What was checked | Gap that matters |
+| --- | --- | --- |
+| Mainline `v7.4-rc6` | Board DTS landed. The 7.4 soc-dt pull lists "arm64: dts: qcom: qcs8550: Add Retroid Pocket 6" [13]. Panel driver and binding are in the same series of releases [11][14][15]. | Board DTS has touch, backlight, ADSP firmware names, speaker calibration names. It has no panel node, no gamepad, no RGB, no back paddles [8][12]. |
+| ROCKNIX `next` | Board DTS adds panel-on-dsi0, back paddles, `htr3212` LEDs, and a `&gamepad` reference [17]. Options select EFI boot, freedreno, Vulkan, and the `openabl` package [18]. Device page says "Mainline Linux" [16]. | Panel compatible string differs from mainline [11][17]. Kernel git revision is not pinned in the options file that was read. |
+| RetroidPocket/linux `retroidpocket/v7.3` | Retroid published this branch. A report of the announcement says it is Linux 7.3 plus 71 commits, with device commits by Teguh Sobirin, plus audioreach and UCM repositories [30][31]. | Not a mainline tree. Not diffed line by line in this pass. |
+| Armada | Fedora bootc image. Release notes through 2026 record Linux 7.2.x (one stated update is 7.2.6), Mesa 26.2.x, FEX 2608–2610, Gamescope builds tagged `ogc`, and a switch from ROCKNIX ABL to OpenABL [22][23]. | Their kernel tree was not cloned here. Treat versions as what the release notes say, not as a single image's `/proc/version`. |
+
+`qcs8550.dtsi` says QCS8550 boots using EFI and that XBL/UEFI describes most reserved regions in the EFI memory map [10]. That matches the boot chain below. No U-Boot port for Retroid's SM8550 devices was found. KettleLinux's Nova note says AYN's U-Boot is for Odin 2 boards and Retroid's U-Boot tree they looked at only had SM8250 [60]. **Open question if a U-Boot tree has appeared since that note.** rp6-os should not plan on U-Boot.
+
+The shared file's copyright header is Teguh Sobirin, 2025, BSD-3-Clause [9]. The Pocket 6 board file's copyright is ROCKNIX, 2026, BSD-3-Clause [8]. Kling's cover letter says ROCKNIX's history did not record the original DTS author [12].
+
+## Boot chain
+
+Qualcomm's application bootloader (ABL) is the menu. OpenABL is that ABL plus a patch: it keeps Qualcomm's ABL, replaces the fastboot menu with its own menu, and boots Linux with the EFI stub [25]. Supported chipsets listed in the OpenABL README include SM8550 [25].
+
+What OpenABL will boot, from drives allowed by its boot-source setting [25]:
+
+1. EFI `BootNext` / `BootOrder`.
+2. Boot Loader Specification Type #1 entries, `\loader\entries\*.conf`.
+3. Unified kernel images, `\EFI\Linux\*.efi`.
+4. extlinux.conf.
+5. `\EFI\BOOT\BOOTAA64.EFI` (GRUB, systemd-boot, or any EFI loader).
+
+It also documents systemd automatic boot assessment (`name+3.conf`) and the Boot Loader Interface variables [25][28]. Settings, including the chosen device model, are stored in the last 4 KiB of the `misc` partition [25]. Updating OpenABL writes `abl` on the inactive slot, then the active slot [25].
+
+### What Armada and ROCKNIX actually write
+
+Armada's SD-card guide: flash the image to the SD card, boot Android, copy the `openabl` folder onto the top of internal storage, run `backup_abl.sh` for the SoC folder (example `openabl/SM8550`), which saves `abl_a.img` and `abl_b.img`, then run `flash_abl.sh` [20]. The guide says flashing the wrong SoC can soft-brick the handheld [20]. Armada's README warns that installation requires bootloader changes that can brick a device or corrupt partitions [22]. The Pocket 6 is in Armada's supported list as SM8550 [21].
+
+ROCKNIX's Pocket 6 page is the same shape: copy `openabl` to internal storage, `backup_abl.sh`, `flash_abl.sh`, then Volume Down for the menu [16]. ROCKNIX's options file sets `BOOTLOADER="arm-efi"` and installs the `openabl` package [18].
+
+OpenABL's own install lines are `fastboot flash abl_a` and `fastboot flash abl_b` [25]. Copying the script folder onto Android's internal storage writes userdata even before the flash. The flash writes both ABL slots. Using the menu writes `misc`. **All three are internal storage.**
+
+An Armada issue from November 2026 records a Pocket 6 that already had ROCKNIX ABL, with Armada installed on internal storage, and the maintainer reply says a later Armada update upgrades the bootloader to OpenABL on reboot [63]. So "SD boot" in these projects still depends on a replaced ABL, and an update can write that ABL again.
+
+### Can the SD card boot with internal storage left untouched?
+
+**Not by the procedure Armada or ROCKNIX document.** Those procedures write `abl_a` and `abl_b`, and OpenABL then writes `misc` [16][20][25].
+
+A separate claim exists and is **unverified**. A July 2026 Reddit post says one Pocket 6, on stock firmware, has a Volume Down menu with a UEFI choice, and that choice chainloads `\EFI\BOOT\BOOTAA64.EFI` from the SD card's FAT partition without flashing ABL. The post says Armada's image had renamed `EFI` to `EFI.disabled`, that restoring the name plus a GRUB `devicetree` line for the Pocket 6 DTB produced a picture, and that the firmware's own DTB left the screen black. The author says it was checked on a single unit with `armada-20260714.img.gz` [26]. A second Reddit post says the same stock UEFI menu boots Pocknix, again with no ABL flash [27]. Armada's current official guide still requires the OpenABL flash [20]. **This project has not seen the menu. Open question: does Jhmaal's firmware build show a UEFI entry, and does it load an SD-card ESP.**
+
+Phase 1 builds the image as if that UEFI entry exists: an ESP, `\EFI\BOOT\BOOTAA64.EFI`, a DTB the loader passes in, two root slots. The first device ticket is only allowed to look. If the menu cannot boot that ESP, **stop**. Flashing ABL is a phase 3 act, and it is forbidden until he approves a backup/restore procedure. The minimal internal change the documented projects require, if the stock menu cannot boot the card, is replacement of `abl_a` and `abl_b` with the SM8550 OpenABL image, after `abl_a.img` and `abl_b.img` are copied off the device, knowing that OpenABL will also write the last 4 KiB of `misc` [20][25]. That is still an internal write. It is not phase 1.
+
+KettleLinux's note says there is no public habit of U-Boot on this SoC for Retroid, and their planned boot path was ROCKNIX's ABL [60]. No EDL firehose or flat build for the Pocket 6 was retrieved in this pass. OpenABL's README says a bad ABL can be restored through EDL (9008) with "the device's flat build" [25]. **Whether that flat build is public is an open question.** The Reddit post claims there is no public RP6 recovery firmware [26]. **Unverified.** Do not discover this by bricking the only unit.
+
+## Rollback without touching internal storage
+
+OpenABL's boot counter follows systemd's Automatic Boot Assessment and stores menu settings in `misc` [25][28]. Using it violates the internal-storage rule. systemd-boot's own counter also wants EFI variables [28]. OpenABL's README says Linux only reaches UEFI variables through `qcom_qseecom_uefisecapp`, and that XBL is missing runtime services on some chips [25]. **Whether stock ABL persists `SetVariable` is unverified.**
+
+The phase 1 mechanism therefore lives entirely on the SD card:
+
+- GPT: ESP (FAT), root slot A, root slot B, and a data partition for Steam libraries if he wants games off the root slots.
+- The ESP holds the loader, both slots' boot entries, and a small counter file.
+- The initramfs, which is on the SD card, increments the counter before `switch_root`. A slot that reaches the Gamescope session clears the counter. A slot that does not, three boots in a row, causes the loader to select the other slot.
+- The updater writes the inactive slot, points the next boot at it, and reboots. Failure returns to the previous slot. No `abl`, `misc`, `boot_a`, or userdata write.
+
+This is a design, cited against the constraints in [25] and [28]. **Untested on device.** It does not brick internal Android, because it never writes it. A bad SD image is recovered by rewriting the card in a PC.
+
+## Firmware and licenses
+
+No blob is committed. `scripts/check_repo.py` rejects firmware-like suffixes and a `firmware/` tree. linux-firmware's redistribution terms are not permission to check the files into this git repo.
+
+| Blob | Where it is named | Legal source | Commit? |
+| --- | --- | --- | --- |
+| `qcom/sm8550/a740_zap.mbn`, `qcom/a740_sqe.fw`, and the GMU bins listed next to them (`qcom/gmu_gen70200.bin`, `qcom/gen70500_gmu.bin`, versions in WHENCE) | Board DT names the zap file [9]. WHENCE lists the zap, `a740_sqe.fw` v1.81, and those GMU files under "Driver: adreno - Qualcomm Adreno GPU firmware", then "Redistributable. See LICENSE.qcom and NOTICE.qcom", SPDX `LicenseRef-LICENSE.qcom` [32] | linux-firmware, downloaded at image build | No |
+| Which GMU filename `adreno-gmu-740.1` requests | Not set in the DT snippet read [7] | **Open question** until the msm driver's table is read for the kernel version we build | No |
+| `ath12k/WCN7850/hw2.0/{board-2.bin,amss.bin,m3.bin}` | DT compatible `pci17cb,1107` and `qcom,wcn7850-pmu` [9]. WHENCE lists the files and "Redistributable. See LICENSE.QualcommAtheros_ath10k" [32] | linux-firmware | No |
+| WCN7850 Bluetooth NVM/rampatch | DT node `qcom,wcn7850-bt` [9] | linux-firmware `qca/` directory contains many NVM files [32]. **Exact filename open question** | No |
+| `adsp.mbn`, `adsp_dtb.mbn` | Pocket 6 DT [8] | Not in the linux-firmware `qcom/sm8550/` listing read [32]. Extract from this unit's own partitions at a phase that is allowed to read them | No |
+| `aw883xx_acf.bin` | Pocket 6 DT [8] | Device-specific speaker calibration. Extract from this unit. Do not borrow another handheld's file. Nova-Deck's firmware repo says a device must not reference another device's path even when the bytes match [33] | No |
+| CDSP `qcom/sm8550/ayntec/cdsp.mbn` | Shared DT enables `&remoteproc_cdsp` with AYN paths [9]. The Pocket 6 file does not override them [8] | Those paths are another product's names. The one-device CDSP note says the firmware sits in the modem partition and stock firmware disables the node [29]. **Do not enable CDSP in phase 1. Do not ship the AYN file.** | No |
+| Audioreach topology and UCM | Retroid's published branches, per the October 2026 write-up [30] | **License unread. Open question** | No |
+| Iris / VPU firmware | Shared DT sets `&iris { status = "okay"; }` [9]. WHENCE has `qcom/vpu/` files under Qualcomm's redistributable license [32] | linux-firmware if the driver requests one of those files. **Which file is an open question** | No |
+| OpenABL / Qualcomm ABL ELF | OpenABL README [25] | OpenABL's own code is GPL-3.0-or-later; its kernel patch is GPL-2.0-only; Qualcomm's ABL is a separate license described in their `LICENSES.md` [25]. **Not used in phase 1 at all** | No |
+| Steam client, Proton, Steam runtime | Valve's arm64 client manifest [48] | Proprietary. Downloaded from Valve at first boot or image build. Not committed | No |
+
+## Prior work
+
+| Project | What it contributes | License evidence | Link |
+| --- | --- | --- | --- |
+| Mainline Linux, including the Pocket 6 DTS and the VTDR6130 panel driver | SoC DT, partial board DT, panel driver | Kernel GPL-2.0. Board DTS header BSD-3-Clause [8]. Shared dtsi BSD-3-Clause, Teguh Sobirin [9] | [7][8][11] |
+| linux-arm-msm patch series by Aaron Kling | Upstream submission for the board and, later, the panel | Signed-off on the public list [12][14] | [12][14] |
+| ROCKNIX | The board DTS mainline credits, the fuller downstream DTS (panel, paddles, LEDs), SM8550 image, OpenABL install | `packages/linux/package.mk` SPDX GPL-2.0-or-later, LibreELEC copyright header [55]. Repo `LICENSE.md` [56] | [16][17] |
+| Armada | Fedora bootc gaming image, Gamescope session, FEX, OpenABL migration, Pocket 6 on the support list | Original software GPL-2.0-or-later [24] | [20][22][23] |
+| Open Handheld Collective, OpenABL | The EFI boot menu these distros flash into ABL | GPL-3.0-or-later for the project, with the exceptions in the README [25] | [25] |
+| Retroid | `RetroidPocket/linux` branch `retroidpocket/v7.3`, plus topology and UCM repos announced with it | Kernel tree; license of the extra repos not read [30][31] | [30][31] |
+| Mesa freedreno / Turnip | GL and Vulkan on Adreno 740 | Gentoo lists Mesa as MIT and SGI-B-2.0 [40] | [40] |
+| FEX-Emu | x86 and x86-64 userspace translator Valve is using on Steam Frame | MIT [45] | [45] |
+| Valve Steam Play (Proton, Gamescope, the arm64 client) | The PC-game path | Gamescope upstream [57]. Proton is a composite. The client is proprietary [48] | [47][48][57] |
+| Holodor, pocknix-os, pb-os | Other Pocket 6 userspace images. Useful as reports, not as a base | Their repos [50][58][59] | [50][58][59] |
+| Nova-Deck qcom-firmwares | States the "extract per device, do not cross-wire blobs" rule, including for SM8550 Pocket 6 | They publish blobs. We do not [33] | [33] |
+| puzzled-pancake rp6-npu-unlock | Stock firmware identity and the fact CDSP is vendor-disabled. Out of scope for games | README says the repo contains no proprietary firmware [29] | [29] |
+| Linaro | Neil Armstrong is the maintainer named on the panel binding [15]. No Linaro Pocket 6 port was retrieved | Binding [15] | [15] |
+| postmarketOS | No Pocket 6 device page was retrieved in this pass | | **Open question** |
+| Spades Port `PORTING.md` | Not found. GitHub code search for that name plus this device returned nothing on 2026-12-07 | | **Open question** |
+| KettleLinux | Notes there is no U-Boot for Retroid SM8550 in the trees they looked at, and that their Nova write-up was partly written before hardware arrived [60] | Their repo | [60] |
+
+## PC games: Steam, FEX, Proton, Turnip
+
+Valve's public SteamOS download remains the Steam Deck image. In September 2026 Ars Technica quoted Pierre-Loup Griffais: Steam Frame is paving the way for more general SteamOS on Arm, and that was exploration, not a general installer [47]. The same article describes FEX as the x86 translator on Frame (Valve funds the FEX maintainer, Ryan Houdek) and Proton as the Windows layer [47].
+
+A native arm64 Steam client is fetchable from Valve's update channel. A third-party script documents the manifest names `steam_client_linuxarm64` and `steam_client_publicbeta_linuxarm64` on `client-update.fastly.steamstatic.com` [48]. An unofficial installer (Steam-ARM) says that client runs x86 Linux titles through FEX and Windows titles through ARM64 Proton, and that client builds after 15 April 2026 `SIGILL` on CPUs without Armv8.1 LSE atomics [49]. The cores in `sm8550.dtsi` are Cortex-A510, A710, A715, and X3 [7], which are later than the Armv8.0 parts that installer names (A53, A57, A72, A73) [49]. **That this unit's client build actually starts is still untested on device.** Steam-ARM is not Valve and not a dependency we vendor.
+
+Armada's release notes describe the same direction from the handheld side: FEX thunks to native GL and Vulkan, "Steam's integrated FEX flow", FEX 2608 through 2610, and Proton builds identified as CachyOS Proton 11 ARM64 [23]. FEX itself requires an x86-64 rootfs on an AArch64 host [46].
+
+Gentoo packaging, checked 2026-12-07:
+
+| Piece | What Gentoo ships | Consequence |
+| --- | --- | --- |
+| Steam client | `packages.gentoo.org` has no `games-util/steam-launcher` (HTTP 404). The Gentoo wiki installs `games-util/steam-launcher` from the steam-overlay and talks about `abi_x86_32` [39] | That is the x86 client instructions. It is the wrong client. Download Valve's arm64 manifest instead [48] |
+| FEX | No `app-emulation/fex` on `packages.gentoo.org` (HTTP 404). A third-party overlay index lists `app-emulation/FEX` in the asahi overlay, arm64, MIT [44]. Upstream is MIT [45] | Overlay ebuild, or a copy of the asahi ebuild. Do not translate the Steam client with Box64 |
+| Box64 | No `app-emulation/box64` on `packages.gentoo.org` (HTTP 404). Upstream is MIT [62] | Keep as a documented fallback if a single title fails under FEX. Not the phase 1 path |
+| Gamescope | `gui-wm/gamescope` 3.17.1 is `~amd64`. arm64 is not keyworded. USE flags include `pipewire` and `systemd`. License BSD-2 [41]. Upstream is Valve's Gamescope [57] | Keyword it in the project overlay. Armada ships an `ogc` Gamescope [23]. If stock Gamescope fails to build or to pace the panel, import the patches they already publish rather than writing new ones |
+| Mesa | `media-libs/mesa` 26.2.7 is stable on arm64. `video_cards_freedreno` is a USE expand [40] | This is the Turnip/Freedreno package. Build it in CI with that USE |
+| DXVK, VKD3D-Proton | Stable ebuilds are keyworded amd64 and x86, and arm64 is explicitly `-arm64` [42][43] | Those ebuilds produce Windows DLLs for a system Wine. The Steam path does not need them in the host root. ARM64 Proton that the client downloads carries DXVK and VKD3D-Proton |
+
+**Recommendation:** native arm64 Steam client from Valve's manifest, FEX plus an x86-64 rootfs for anything the client still runs as x86, ARM64 Proton for Windows games, Mesa Turnip as the only Vulkan device Gamescope and Proton should see. Box64 is not installed on the default path. System Wine from Gentoo is not the compatibility layer. **Untested on device.**
+
+### What Turnip can be expected to run
+
+This is other people's data on Adreno 740, not a run on this Pocket 6.
+
+- FauxVkDB's reading of one Turnip 26.3.0-devel report on Adreno 740 (`5143-43050a01`) says the feature set covers DX9 through basic DX12 against DXVK 1.10.3 and vkd3d-proton, that DX12 feature level 12_0 is missing `sparseResidencyImage2D`, and that 12_1 is missing fragment-shader interlock [53]. The site presents this as an estimate.
+- vkd3d-proton issue 2647 tracks high-end DX12 titles (Starfield and others) failing shader compilation on Turnip. Reporters include Adreno 740 [51].
+- A Turnip issue on Adreno 740 reports Final Fantasy VII Rebirth failing because a shader needs 16-bit shader ops the driver is not exposing [52].
+- Holodor's RP6 release notes say DX12 feature level 12_1 titles they tried do run, and that DX12 Shader Model 6.6 / Unreal Engine 5-only titles do not start on Turnip a740 [50]. That disagrees with the FauxVkDB 12_1 gap [53]. **Unverified which is true on this GPU revision. Untested on device.**
+
+So "most of the library just works" is the acceptance bar for phase 2, not a description of Turnip in late 2026. Plan on DX9–DX11 as the likely set, and on a written compatibility list for DX12. Do not promise UE5 titles.
+
+## Session, wizard, updates
+
+Gamescope is the session [41][57]. Steam's Big Picture UI inside that session is the home screen. RetroArch is launched from a Steam shortcut after the Steam path exists. There is no EmulationStation and no ES-DE.
+
+The first-boot wizard is a program we have to write. Nothing retrieved in Gentoo or Armada is a controller-only Wi-Fi and storage wizard we can drop in unchanged. Armada's guide sends the user through Steam's own language, Wi-Fi, and sign-in screens [20]. That covers sign-in once the network exists. It does not cover "no terminal, and the image has never seen this Wi-Fi". The wizard is a Gamescope client, reads the controller, writes NetworkManager profiles, then hands off to Steam. Storage choice is "SD data partition" versus "keep games on the root slot", both on the card. It must not offer an internal-install option.
+
+The one-button update runs the slot writer described in [Rollback](#rollback-without-touching-internal-storage). The button is a shortcut in the same session. He does not edit `loader.conf` or Portage config. Defaults (refresh, TDP-style power profile, fan on the kernel curve, Proton experimental or the pinned Proton) ship in the image.
+
+Power profiles and a custom fan curve are phase 2. The kernel already has a fan curve in the shared DT [9]. Changing it before a device measurement is guesswork.
+
+## Gentoo fit
+
+Gentoo is a fit for the build system and a poor fit for a few binary and kernel pieces. The small change is an overlay plus CI, not a different distribution.
+
+What already matches:
+
+- aarch64 stage3 exists and Catalyst builds stages [37].
+- crossdev is the documented way to build for another tuple [35]. The device never runs a compiler. CI does.
+- Binary packages and `PORTAGE_BINHOST` are documented [36]. `emerge -G` on a throwaway root is the test that the device would not compile.
+- systemd is a supported profile [38].
+- Mesa with freedreno is keyworded arm64 [40].
+
+What is a bad fit, and the smallest change:
+
+| Problem | Evidence | Smallest change |
+| --- | --- | --- |
+| Stock `gentoo-kernel-bin` does not know this board | Board DT in v7.4-rc6 has no panel node [8]. Gamepad and paddles are downstream [17] | A `sys-kernel` ebuild that builds a pinned kernel in CI and installs `Image`, modules, and the DTB. Patches stay in the overlay. No out-of-tree patch is committed as a blob |
+| Gamescope has no arm64 keyword | [41] | `KEYWORDS` in the overlay. Pull Armada's published Gamescope patches only if the stock build fails [23] |
+| FEX is not in the main tree | [44][45] | Overlay ebuild from the asahi ebuild or upstream |
+| The documented Gentoo Steam install is the x86 client | [39] | Do not use steam-overlay's launcher. A fetch script for `steam_client_linuxarm64` [48] |
+| DXVK and VKD3D-Proton ebuilds are `-arm64` | [42][43] | Do not keyword them. Let ARM64 Proton supply the DLLs |
+| Gentoo has no bootc/ostree equivalent wired up for this | Armada gets atomic updates from Fedora bootc [22] | Do not build an ostree stack in phase 1. Slot A/B on the SD card is the whole update mechanism |
+| Device-specific firmware is not in linux-firmware | [8][32] | Extract on a later, approved read of his own partitions. Audio and speaker tuning stay broken until then, and the ticket says so |
+
+## Init system
+
+**Use systemd.**
+
+Gentoo supports OpenRC and systemd [38]. The session we are copying is a systemd session: Armada is Fedora bootc [22], Gamescope's Gentoo ebuild has a `systemd` USE flag [41], and the boot-counting spec we have to implement beside is systemd's [28]. NetworkManager and PipeWire are already how Armada's release notes describe the image [23]. OpenRC would mean writing the Gamescope session, the user bus, and the rollback integration with no upstream unit to start from. That is the larger change. OpenRC is not selected.
+
+## Ticket plan
+
+Phase 1 tickets are ordered. Each one is verifiable without the Pocket 6, except P1-11, which is the gated device check and is **untested on device** until he runs it. P1-11 is forbidden from writing internal storage. A ticket is done only when its check passes. Later tickets may assume earlier ones.
+
+### Phase 1
+
+**P1-1. CI skeleton.** GitHub Actions runs `scripts/check_repo.py`. Done when a pull request runs that job and a committed `.mbn` would fail it. This repository's docs-only workflow is that skeleton. No compiler yet.
+
+**P1-2. systemd stage root.** Catalyst, or a pinned official aarch64 systemd stage3 plus a recorded snapshot, produces a root filesystem. Done when the log records the stage tarball URL and SHA256 from a Gentoo mirror [37][38]. No device.
+
+**P1-3. Binhost.** crossdev or an aarch64 builder publishes one package, then Mesa with `video_cards_freedreno`, and a second container installs it with `emerge -G` without a compiler [35][36][40]. Done when that second container's log shows the install and no `gcc` invocation.
+
+**P1-4. Kernel and DTB.** CI builds `Image`, modules, and `qcs8550-retroidpocket-rp6.dtb` from a pinned tree. The overlay patch must attach the internal panel and the two back paddles, and it must record the compatible-string choice (`retroidpocket,rp6-panel` versus ROCKNIX's `vtdr6130,rp6`) [11][17]. Gamepad `compatible` stays an open question until the included dtsi is quoted in the commit message. Done when the CI artifact contains those three outputs and the patch header lists the still-open nodes. QEMU does not load this DTB. **Untested on device.**
+
+**P1-5. SD image layout.** A GPT image with an ESP, `\EFI\BOOT\BOOTAA64.EFI`, slot A, slot B, and the DTB. The image contains no ABL ELF. The build does not call fastboot. Done when a host-side test mounts the ESP and checks those paths. **Untested on device.**
+
+**P1-6. Gamescope and Steam userspace.** systemd unit starts Gamescope [41]. A fetch script knows Valve's `steam_client_linuxarm64` manifest [48]. FEX and an x86-64 rootfs are installed [45][46]. No Box64 on the default path. No ES-DE, no EmulationStation. Done when the root's package list and unit files match that, and CI can skip the Valve download by using a fixture. **Untested on device.**
+
+**P1-7. QEMU boot.** `qemu-system-aarch64 -M virt` with AAVMF boots the image to a systemd target that writes a ready marker. Gamescope needs a real DRM device and is not what this QEMU run has to display. Done when the CI log shows the marker. This does not test the panel, Turnip, or the Pocket 6 DTB.
+
+**P1-8. First-boot wizard.** A controller-driven UI (the test injects controller key codes) walks Wi-Fi, Steam sign-in handoff, and storage, in a dry-run mode with no shell. Done when that dry-run completes under QEMU or a VM. Real association is **untested on device.**
+
+**P1-9. One-button update and rollback.** The shortcut's command writes a deliberately bad slot B. The next boot lands on slot A because the ESP counter tripped. Done when that QEMU test passes and the image contains no internal-storage partition. **Untested on device.**
+
+**P1-10. RetroArch.** RetroArch is installed and a Steam shortcut file launches it. ES-DE is absent. Done when the shortcut file is in the image and a CI test resolves it. **Untested on device.** Main-tree Gentoo package pages for RetroArch returned HTTP 404 on 2026-12-07 (`games-emulation/retroarch` and `app-emulation/retroarch`), so the ebuild lives in the overlay until a main-tree ebuild is found. **Open question where Gentoo currently ships it.**
+
+**P1-11. First device checklist. Untested on device. Stop rule.** On his Pocket 6, with the stock firmware still in place:
+
+1. Hold Volume Down at power-on and write down every menu item. Do not confirm any item that says flash, fastboot, or EDL.
+2. If a UEFI entry exists, try the phase 1 card once [26]. If the screen stays black, do not flash anything. Bring the card back and add the DTB line.
+3. If no entry boots the card, stop. The next step would be `flash_abl.sh` or `fastboot flash abl_a` / `abl_b` [20][25]. That is phase 3. Leave Android as it is.
+4. Only if the card did boot with no internal write: display, touch, both sticks, face buttons, both rear paddles, Wi-Fi, Bluetooth, speakers, headphone jack, fan, battery report, sleep, USB-C display, Steam login, one Proton game, RetroArch from the shortcut, and a rollback drill that uses only the SD card.
+
+### Phase 2
+
+Still SD-only. Still no internal writes. Daily-driver comparison against Armada on the same card size [20][23].
+
+- Compatibility list for his library: which titles reach the menu, which stay at a frame cap, which hit the Turnip gaps in [51][52][53].
+- Power profiles on top of the kernel's cpufreq tables [7].
+- Fan curve changes only after a temperature log from P1-11.
+- Sleep, once the fake-suspend versus `s2idle` conflict is resolved on the device [16][50].
+- Wizard and the update button polished so he never opens a terminal.
+- Audio, if and only if the topology license is settled and the calibration file is extracted from his unit under a read-only procedure he has approved. Until then, audio stays a known gap.
+
+### Phase 3
+
+Not started until he says so in writing, after a backup/restore procedure has been tested.
+
+1. Read-only backup of `abl_a` and `abl_b`, copied to a PC, checked by reading them back [20].
+2. A tested restore of those two partitions. A full UFS image and a public EDL flat build were not found [25][26]. **Open question.** Do not flash ABL while that is still open, even in phase 3, unless he accepts the residual risk in writing.
+3. Internal install of the OS, only after the SD image has already been his daily driver and the restore drill has succeeded. The SD slots remain the update mechanism. Internal Android partitions are not the A/B pair.
+
+## Open questions
+
+Collected in one place. Each one is unresolved on purpose.
+
+1. QCS8550 vs QCM8550 vs SM8550-AB on this board [1][2][3][4][8][29].
+2. Prime-core fuse: 3.1872 GHz OPP vs briefs that also say 3.2 and 3.36 GHz [3][4][7].
+3. Which optional ISA features exist on all eight cores (`/proc/cpuinfo`). Blocks final CFLAGS [18][54].
+4. His unit's RAM size, 8 GB or 12 GB [1].
+5. LPDDR5 vs LPDDR5x [1][2].
+6. Panel compatible string and the missing mainline panel node [8][11][17].
+7. Touch GPIO 14/15 versus pinctrl on gpio 24/25 [8][9].
+8. Gamepad driver `compatible` behind ROCKNIX's `&gamepad` [12][17].
+9. What `qcs8550-retroidpocket-rp6-top-dpad.dts` changes, and which layout his unit is [19].
+10. GMU firmware filename for `adreno-gmu-740.1`, VPU firmware filename, Bluetooth NVM filename, and whether `board-2.bin` knows this board [7][9][32].
+11. License of Retroid's audioreach and UCM repositories [30].
+12. Stock Volume Down menu: is there a UEFI entry that boots an SD ESP with zero internal writes [20][26][27]?
+13. Does stock firmware persist EFI variables [25][28]?
+14. Is there a public EDL flat build for this handheld [25][26]?
+15. Sleep: ROCKNIX fake suspend vs Holodor `s2idle` [16][50].
+16. USB-C DP actually wired [1][9][30][50].
+17. Fuel-gauge part and real battery behavior [1][9].
+18. Haptics in mainline [34][50].
+19. DX12 feature level on this Adreno 740: FauxVkDB and vkd3d-proton issues vs Holodor's release notes [50][51][52][53].
+20. Where Gentoo currently packages RetroArch. The package URLs checked returned 404.
+21. postmarketOS device page, and Spades Port `PORTING.md`. Not found in this pass.
+22. `qcom,msm-id` / `board-id`. KettleLinux says the RP6 DTS sets them [60]. The `v7.4-rc6` board file that was read does not contain those properties [8]. **Unverified.**
+
+## Sources
+
+Retrieved 2026-12-07 unless the title says otherwise.
+
+1. Retroid store, Pocket 6 specifications. <https://www.goretroid.com/products/retroid-pocket-6-handheld>
+2. LineageOS wiki, RP6. <https://wiki.lineageos.org/devices/RP6/>
+3. Qualcomm, QCS8550/QCM8550 product brief (PDF). <https://docs.qualcomm.com/doc/87-61717-1/87-61717-1_REV_A_QUALCOMM_QCS8550_QCM8550_PROCESSORS_PRODUCT_BRIEF.pdf>
+4. Qualcomm, Snapdragon 8 Gen 2 product brief (PDF, 2022). <https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/images/company/news-media/media-center/press-kits/summit-2022/day-1/documents/Snapdragon_8_Gen_2_Product_Brief.pdf>
+5. Ars Technica, Snapdragon 8 Gen 2 core mix, 15 Nov 2022. <https://arstechnica.com/gadgets/2022/11/the-snapdragon-8-gen-2-brings-wi-fi-7-sticks-with-some-32-bit-support/>
+6. Android Authority, Snapdragon 8 Gen 2 deep dive. <https://www.androidauthority.com/snapdragon-8-gen-2-explained-3231826/>
+7. Linux v7.4-rc6, `arch/arm64/boot/dts/qcom/sm8550.dtsi`. <https://github.com/torvalds/linux/blob/v7.4-rc6/arch/arm64/boot/dts/qcom/sm8550.dtsi>
+8. Linux v7.4-rc6, `qcs8550-retroidpocket-rp6.dts`. <https://github.com/torvalds/linux/blob/v7.4-rc6/arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts>
+9. Linux v7.4-rc6, `qcs8550-ayntec-common.dtsi`. <https://github.com/torvalds/linux/blob/v7.4-rc6/arch/arm64/boot/dts/qcom/qcs8550-ayntec-common.dtsi>
+10. Linux v7.4-rc6, `qcs8550.dtsi`. <https://github.com/torvalds/linux/blob/v7.4-rc6/arch/arm64/boot/dts/qcom/qcs8550.dtsi>
+11. Linux v7.4-rc6, `drivers/gpu/drm/panel/panel-visionox-vtdr6130.c`. <https://github.com/torvalds/linux/blob/v7.4-rc6/drivers/gpu/drm/panel/panel-visionox-vtdr6130.c>
+12. Aaron Kling, "[PATCH v2 0/4] arm64: dts: qcom: Support Retroid Pocket QCS8550 Devices", 20 Aug 2026. <https://lists.openwall.net/linux-kernel/2026/08/21/208>
+13. SoC devicetree pull for 7.4, listing the Pocket 6 commit, 22 Oct 2026. <https://lists.openwall.net/linux-kernel/2026/10/22/700>
+14. Aaron Kling, "[PATCH v2 4/4] drm/panel: visionox-vtdr6130: Add Retroid Pocket 6 panel", 25 Sep 2026. <https://lists.openwall.net/linux-kernel/2026/09/25/334>
+15. Mirror of the v7.4-rc3 Visionox VTDR6130 binding. <https://sbexr.rabexc.org/latest/sources/fa/0c179f7a2e2b40.html>
+16. ROCKNIX wiki, Retroid Pocket 6. <https://rocknix.org/devices/retroid/retroid-pocket-6/>
+17. ROCKNIX `next`, `qcs8550-retroidpocket-rp6.dts`. <https://github.com/ROCKNIX/distribution/blob/next/projects/ROCKNIX/devices/SM8550/linux/dts/qcom/qcs8550-retroidpocket-rp6.dts>
+18. ROCKNIX `next`, SM8550 `options`. <https://github.com/ROCKNIX/distribution/blob/next/projects/ROCKNIX/devices/SM8550/options>
+19. ROCKNIX, `qcs8550-retroidpocket-rp6-top-dpad.dts` at `7dfbc53d`. <https://github.com/ROCKNIX/distribution/blob/7dfbc53d186c62fa35abdf21543966f0419ebc6b/projects/ROCKNIX/devices/SM8550/linux/dts/qcom/qcs8550-retroidpocket-rp6-top-dpad.dts>
+20. Armada, "Run from an SD Card". <https://armadaos.dev/getting-started/flashing-to-an-sd-card/>
+21. Armada, supported devices. <https://armadaos.dev/devices/supported-devices/>
+22. Armada repository README. <https://github.com/armada-os/armada>
+23. Armada releases. <https://github.com/armada-os/armada/releases>
+24. Armada `LICENSE.md`. <https://github.com/armada-os/armada/blob/main/LICENSE.md>
+25. OpenABL README. <https://github.com/OpenHandheldCollective/OpenABL/blob/master/README.md>
+26. Reddit, one-unit report of stock UEFI SD boot for Armada, Jul 2026. <https://www.reddit.com/r/retroid/comments/1v645v2/booting_armada_on_the_retroid_pocket_6_via_stock/>
+27. Reddit, one-unit report of stock UEFI SD boot for Pocknix. <https://www.reddit.com/r/retroid/comments/1vdcc8z/booting_pocknix_on_the_retroid_pocket_6_with_zero/>
+28. systemd, Automatic Boot Assessment. <https://systemd.io/AUTOMATIC_BOOT_ASSESSMENT/>
+29. puzzled-pancake, RP6 CDSP/NPU unlock README. <https://github.com/puzzled-pancake/rp6-npu-unlock/blob/master/README.md>
+30. Cart & Pixel, "Retroid Publishes a Linux 7.3 Kernel", 20 Oct 2026. <https://cartandpixel.com/news/retroid-linux-kernel-pocket-6-nova-duo/>
+31. `RetroidPocket/linux` branch `retroidpocket/v7.3`. <https://github.com/RetroidPocket/linux/tree/retroidpocket/v7.3>
+32. linux-firmware `WHENCE` (Adreno section and ath12k WCN7850 section). <https://gitlab.com/kernel-firmware/linux-firmware/-/blob/main/WHENCE>
+33. Nova-Deck `qcom-firmwares` README. <https://github.com/Nova-Deck/qcom-firmwares>
+34. LineageOS Gerrit, vendor QCS8550 devicetree adding the Pocket 6, including `pm8550b_haptics`. <https://review.lineageos.org/c/LineageOS/android_kernel_ayn_qcs8550-devicetrees/+/491805>
+35. Gentoo wiki, crossdev. <https://wiki.gentoo.org/wiki/Crossdev>
+36. Gentoo wiki, binary package guide. <https://wiki.gentoo.org/wiki/Binary_package_guide>
+37. Gentoo wiki, Catalyst. <https://wiki.gentoo.org/wiki/Catalyst>
+38. Gentoo wiki, systemd. <https://wiki.gentoo.org/wiki/Systemd>
+39. Gentoo wiki, Steam. <https://wiki.gentoo.org/wiki/Steam>
+40. Gentoo packages, `media-libs/mesa`. <https://packages.gentoo.org/packages/media-libs/mesa>
+41. Gentoo packages, `gui-wm/gamescope`. <https://packages.gentoo.org/packages/gui-wm/gamescope>
+42. Gentoo packages, `app-emulation/dxvk`. <https://packages.gentoo.org/packages/app-emulation/dxvk>
+43. Gentoo packages, `app-emulation/vkd3d-proton`. <https://packages.gentoo.org/packages/app-emulation/vkd3d-proton>
+44. Third-party overlay index, `app-emulation/FEX` in the asahi overlay. <https://gpo.zugaina.org/app-emulation/FEX>
+45. FEX-Emu (MIT). <https://github.com/FEX-Emu/FEX>
+46. FEX wiki, x86-64 rootfs requirement. <https://wiki.fex-emu.com/index.php/Development:Setting_up_RootFS>
+47. Ars Technica, Valve's FEX and Proton layers on Steam Frame, 16 Sep 2026. <https://arstechnica.com/gaming/2026/09/not-just-proton-getting-to-know-valves-new-steamos-compatibility-layers/>
+48. Example fetch script for Valve's `steam_client_linuxarm64` manifest. <https://github.com/Hi5808/steamos-mainline/blob/master/fetch-steam-arm64.sh>
+49. Unofficial Steam-ARM installer README (LSE requirement and Proton/FEX split). <https://github.com/Scrumpper/Steam-ARM>
+50. Holodor RP6 release notes. <https://github.com/transentient/holodor/releases>
+51. vkd3d-proton issue 2647, DX12 shader compile failures on Turnip, including Adreno 740 reports. <https://github.com/HansKristian-Work/vkd3d-proton/issues/2647>
+52. Turnip issue, Adreno 740 missing 16-bit shader ops, Final Fantasy VII Rebirth. <https://github.com/MrPurple666/purple-turnip/issues/39>
+53. FauxVkDB, Turnip on Adreno 740 feature estimate. <https://fauxvkdb.canonspike.com/gpu/5143-43050a01/4fd2fd30311af301>
+54. GCC, AArch64 options (`-mcpu`, `-march`, `-mtune`). <https://gcc.gnu.org/onlinedocs/gcc/AArch64-Options.html>
+55. ROCKNIX `packages/linux/package.mk` SPDX header. <https://github.com/ROCKNIX/distribution/blob/next/packages/linux/package.mk>
+56. ROCKNIX `LICENSE.md`. <https://github.com/ROCKNIX/distribution/blob/next/LICENSE.md>
+57. Valve Gamescope. <https://github.com/ValveSoftware/gamescope>
+58. pocknix-os. <https://github.com/shuuri-labs/pocknix-os>
+59. pb-os. <https://github.com/project-barry/pb-os>
+60. KettleLinux, Retroid Pocket Nova notes (U-Boot and ABL). <https://github.com/kettlelinux/kettlelinux/blob/main/docs/RPNOVA.md>
+61. Liliputing, Pocket 6 announcement, storage line that conflicts with the store page. <https://liliputing.com/the-229-retroid-pocket-6-handheld-has-a-120-hz-amoled-display-snapdragon-8-gen-2/>
+62. box64 (MIT). <https://github.com/ptitSeb/box64>
+63. Armada issue 882, Pocket 6 bootloader upgrade to OpenABL. <https://github.com/armada-os/armada/issues/882>
