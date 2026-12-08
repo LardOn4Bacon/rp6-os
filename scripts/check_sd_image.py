@@ -357,6 +357,28 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
     session_user = (slot / "usr" / "libexec" / "rp6-session-user").read_text(encoding="utf-8")
     if "SDL_GAMECONTROLLERCONFIG_FILE=/usr/share/rp6-os/gamecontrollerdb.txt" not in session_user:
         die(f"{slot_name} session does not export the SDL gamepad map")
+    if "run_logged gamescope -e -- steam -gamepadui" not in session_user:
+        die(f"{slot_name} session does not keep a copy of the gamescope log")
+    diag = slot / "etc" / "init.d" / "rp6-diag"
+    if diag.read_bytes() != (REPO / "boot" / "rp6-diag.initd").read_bytes():
+        die(f"{slot_name} rp6-diag does not match boot/rp6-diag.initd")
+    if not os.access(diag, os.X_OK):
+        die(f"{slot_name} rp6-diag is not executable")
+    diag_link = slot / "etc" / "runlevels" / "boot" / "rp6-diag"
+    if not diag_link.is_symlink() or os.readlink(diag_link) != "/etc/init.d/rp6-diag":
+        die(f"{slot_name} rp6-diag is not in the boot runlevel")
+    helper = slot / "usr" / "libexec" / "rp6-diag"
+    if helper.read_bytes() != (REPO / "boot" / "rp6-diag").read_bytes():
+        die(f"{slot_name} rp6-diag helper does not match boot/rp6-diag")
+    if not os.access(helper, os.X_OK):
+        die(f"{slot_name} rp6-diag helper is not executable")
+    if "fastboot" in helper.read_text(encoding="utf-8").casefold():
+        die(f"{slot_name} diag helper names fastboot")
+    if "sync" not in fstab or "flush" not in fstab:
+        die(f"{slot_name} fstab does not mount the ESP with sync,flush")
+    pythons = list((slot / "usr" / "bin").glob("python3*"))
+    if not pythons:
+        die(f"{slot_name} has no python3 for rp6-diag")
     rules_dir = slot / "etc" / "udev" / "rules.d"
     rules = list(rules_dir.glob("*rp6*")) if rules_dir.is_dir() else []
     if rules:

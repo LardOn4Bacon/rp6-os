@@ -65,11 +65,16 @@ def select_run(runs: list[dict], branch: str = "main") -> dict:
 def gh_json(args: list[str]) -> object:
     if shutil.which("gh") is None:
         die("gh is not installed")
-    print("+ gh " + " ".join(args), flush=True)
-    proc = subprocess.run(["gh", *args], check=False, text=True, capture_output=True)
-    if proc.returncode != 0:
-        die(f"gh failed\n{proc.stderr.strip()}")
-    return json.loads(proc.stdout)
+    last = ""
+    for attempt in range(1, 4):
+        print("+ gh " + " ".join(args), flush=True)
+        proc = subprocess.run(["gh", *args], check=False, text=True, capture_output=True)
+        if proc.returncode == 0:
+            return json.loads(proc.stdout)
+        last = proc.stderr.strip()
+        print(f"gh attempt {attempt} failed: {last}", flush=True)
+        time.sleep(5 * attempt)
+    die(f"gh failed\n{last}")
 
 
 def list_runs(workflow: str) -> list[dict]:

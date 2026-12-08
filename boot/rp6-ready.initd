@@ -69,12 +69,34 @@ bless_slot() {
 	blessed=rp6os-$slot.conf
 }
 
+# rp6-diag flushes the FAT log and then writes this flag. Waiting
+# before the marker means a QEMU kill, which starts once the marker
+# is visible, cannot land in the middle of that write. On the device
+# this service does not power off, so it does not wait.
+wait_diag() {
+	if [ ! -x /etc/init.d/rp6-diag ]; then
+		return 0
+	fi
+	i=0
+	while [ "$i" -lt 240 ]; do
+		if [ -f /run/rp6-diag/capture-done ]; then
+			return 0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	printf 'RP6OS_DIAG_WAIT_TIMEOUT\n' >/dev/console
+}
+
 start() {
 	slot=unknown
 	if [ -s /etc/rp6-os-slot ]; then
 		read -r slot < /etc/rp6-os-slot
 	fi
 	bless_slot
+	if rp6_qemu_virt; then
+		wait_diag
+	fi
 	printf 'RP6OS_READY\n' > /dev/console
 	printf 'RP6OS_SLOT=%s\n' "$slot" > /dev/console
 	printf 'RP6OS_BLESSED=%s\n' "$blessed" > /dev/console

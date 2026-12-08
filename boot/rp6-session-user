@@ -34,6 +34,18 @@ log "RP6OS_SESSION_USER=$(id -un)"
 log "RP6OS_SESSION_SEAT=${XDG_SEAT:-none}"
 log "RP6OS_SESSION_RUNTIME=${XDG_RUNTIME_DIR:-none}"
 
+# rp6-diag copies this file onto the FAT partition. tee keeps the
+# serial console, which is what the QEMU session proof reads.
+run_logged() {
+	mkdir -p /run/rp6 2>/dev/null || true
+	touch /run/rp6/session.log 2>/dev/null || true
+	if [ -w "$console" ]; then
+		"$@" 2>&1 | tee -a /run/rp6/session.log >"$console"
+		return $?
+	fi
+	"$@" >>/run/rp6/session.log 2>&1
+}
+
 qemu=0
 compat=/sys/firmware/devicetree/base/compatible
 if [ -r "$compat" ] && tr '\0' '\n' <"$compat" | grep -a -qx 'linux,dummy-virt'; then
@@ -64,20 +76,17 @@ if [ "$qemu" -eq 1 ]; then
 	# image, so this boot does not claim a finished composite.
 	log "RP6OS_SESSION_LAUNCH"
 	log "RP6OS_SESSION_ARGV=gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui"
-	if [ -w "$console" ]; then
-		exec gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui >"$console" 2>&1
-	fi
-	exec gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui
+	run_logged gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui
+	exit $?
 fi
 
 steam_root=${HOME}/.local/share/Steam
 if [ ! -f "$steam_root/.rp6-steam-ready" ]; then
 	log "RP6OS_SESSION_BOOTSTRAP"
-	exec /usr/libexec/rp6-steam-bootstrap
+	run_logged /usr/libexec/rp6-steam-bootstrap
+	exit $?
 fi
 
 export PATH="${HOME}/.local/bin:${PATH}"
-if [ -w "$console" ]; then
-	exec gamescope -e -- steam -gamepadui >"$console" 2>&1
-fi
-exec gamescope -e -- steam -gamepadui
+run_logged gamescope -e -- steam -gamepadui
+exit $?
