@@ -915,6 +915,15 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
     print(text, end="", flush=True)
     print("RP6_SD_IMAGE_END", flush=True)
     print("QEMU boot is P1-7. This build does not boot the image. Untested on device.", flush=True)
+    # The script re-execs through sudo. Later workflow steps run as the
+    # runner user and cannot delete files in a root-owned directory.
+    uid = os.environ.get("SUDO_UID")
+    gid = os.environ.get("SUDO_GID")
+    if uid and gid:
+        for current, dirnames, filenames in os.walk(out):
+            os.chown(current, int(uid), int(gid))
+            for name in dirnames + filenames:
+                os.chown(os.path.join(current, name), int(uid), int(gid))
 
 
 def self_test() -> None:

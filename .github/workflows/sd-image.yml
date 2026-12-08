@@ -47,7 +47,7 @@ jobs:
         env:
           WORK_DIR: ${{ runner.temp }}/rp6-os-sd-image
         run: |
-          rm -f "${WORK_DIR}/out/rp6-os-sd.img"
+          sudo rm -f "${WORK_DIR}/out/rp6-os-sd.img"
           echo "RP6_PARTITION_TABLE_BEGIN"
           cat "${WORK_DIR}/out/partition-table.txt"
           echo "RP6_PARTITION_TABLE_END"
