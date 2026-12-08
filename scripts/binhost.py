@@ -339,6 +339,9 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 # xwayland requires these. The profile leaves X off.
                 "media-libs/libglvnd X",
                 "media-libs/libepoxy X",
+                # The gtk plugin pulls gtk+, which wants cairo[X]. Gamescope
+                # does not need that plugin. The profile has no X stack for it.
+                "gui-libs/libdecor -gtk",
                 "sys-auth/pambase elogind -systemd",
                 "sys-auth/elogind -systemd",
                 "",
