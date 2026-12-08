@@ -1,0 +1,76 @@
+SPDX-License-Identifier: BSD-3-Clause
+
+arm64: dts: qcom: rp6: enable the UART gamepad
+
+The node is the one in RetroidPocket/linux
+qcs8550-retroidpocket-common.dtsi at
+2209a42da1a891d0d140293f5831c50e4aa9cc61 (SPDX BSD-3-Clause,
+copyright Teguh Sobirin), plus axis-range from that tree's
+qcs8550-retroidpocket-rp6.dts at the same commit. Properties,
+and where each one was read:
+
+    &uart15 { status = "okay"; }          common dtsi, uart15 block
+    compatible = "retroidpocket,rsinput"  common dtsi
+    gamepad-name = "RetroidPocket Gamepad"
+    gamepad-bus = <0x0003>
+    gamepad-vid = <0x2020>
+    gamepad-pid = <0x3001>
+    gamepad-rev = <0x0001>
+    vdd-supply = <&vreg_bob2>
+    enable-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>
+    pinctrl-0 = <&mcu_en_active>
+    pinctrl-names = "default"
+    axis-range = <1024>                   RP6 dts &gamepad override
+
+No boot-gpios, reset-gpios, invert-*, or trigger deadzone. Those
+properties are absent from both of those nodes. The top-dpad dts
+sets invert-x and invert-y; this unit's layout is still unverified,
+so those two booleans are not copied.
+
+uart15, vreg_bob2, and mcu_en_active already exist in v7.4-rc6.
+Retroid's sm8550.dtsi at the same commit and mainline v7.4-rc6
+both give uart15 pinctrl qup_uart15_default: gpio74 and gpio75,
+function qup2_se7. The source board file does not override that
+pinctrl, and this patch does not either. mcu_en_active in mainline
+qcs8550-ayntec-common.dtsi matches Retroid's state: gpio12, function
+gpio, bias-pull-down. vreg_bob2 is pm8550 bob2, 2720000-3960000 uV,
+in both trees. Baud is not a DT property. The binding and the driver
+set 115200.
+
+ROCKNIX's qcs8550-ayn-common.dtsi uses compatible gamepad,rsinput
+and the name "AYN Odin2 Gamepad". That node is not copied.
+
+Rear paddles stay the gpio-keys nodes already on this board:
+TLMM gpio 57 BTN_Z and gpio 58 BTN_C, from ROCKNIX.
+
+QEMU virt does not load this DTB. Untested on device.
+
+--- a/arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts
++++ b/arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts
+@@ -186,6 +186,26 @@
+ 	status = "disabled";
+ };
+ 
++&uart15 {
++	status = "okay";
++
++	gamepad {
++		compatible = "retroidpocket,rsinput";
++
++		gamepad-name = "RetroidPocket Gamepad";
++		gamepad-bus = <0x0003>;
++		gamepad-vid = <0x2020>;
++		gamepad-pid = <0x3001>;
++		gamepad-rev = <0x0001>;
++
++		vdd-supply = <&vreg_bob2>;
++		enable-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
++		pinctrl-0 = <&mcu_en_active>;
++		pinctrl-names = "default";
++
++		axis-range = <1024>;
++	};
++};
+ 
+ &pmk8550_pwm {
+ 	status = "okay";

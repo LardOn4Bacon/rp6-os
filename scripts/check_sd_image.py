@@ -343,6 +343,24 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
         if stripped.startswith("#") or "agetty" not in line or "tty1" not in line:
             continue
         die(f"{slot_name} still respawns agetty on tty1")
+    mapping = slot / "usr" / "share" / "rp6-os" / "gamecontrollerdb.txt"
+    if not mapping.is_file():
+        die(f"{slot_name} has no SDL gamepad map")
+    if mapping.read_bytes() != (REPO / "boot" / "gamecontrollerdb.txt").read_bytes():
+        die(f"{slot_name} gamepad map does not match boot/gamecontrollerdb.txt")
+    environment = (slot / "etc" / "environment").read_text(encoding="utf-8")
+    if "SDL_GAMECONTROLLERCONFIG_FILE=/usr/share/rp6-os/gamecontrollerdb.txt" not in environment:
+        die(f"{slot_name} does not export the SDL gamepad map")
+    profile = slot / "etc" / "profile.d" / "rp6-gamepad.sh"
+    if not profile.is_file():
+        die(f"{slot_name} has no profile.d gamepad script")
+    session_user = (slot / "usr" / "libexec" / "rp6-session-user").read_text(encoding="utf-8")
+    if "SDL_GAMECONTROLLERCONFIG_FILE=/usr/share/rp6-os/gamecontrollerdb.txt" not in session_user:
+        die(f"{slot_name} session does not export the SDL gamepad map")
+    rules_dir = slot / "etc" / "udev" / "rules.d"
+    rules = list(rules_dir.glob("*rp6*")) if rules_dir.is_dir() else []
+    if rules:
+        die(f"{slot_name} has an rp6 udev rule: {[path.name for path in rules]}")
     modroot = slot / "usr" / "lib" / "modules"
     if not modroot.is_dir():
         die(f"{slot_name} has no usr/lib/modules")

@@ -19,6 +19,10 @@
 
 set -u
 
+# SDL2 does not build a mapping for this UART gamepad. SDL3 does.
+# tty1 execs this script and does not source /etc/profile.
+export SDL_GAMECONTROLLERCONFIG_FILE=/usr/share/rp6-os/gamecontrollerdb.txt
+
 console=/dev/console
 log() {
 	if ! printf '%s\n' "$1" >"$console" 2>/dev/null; then
