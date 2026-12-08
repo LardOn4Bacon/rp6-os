@@ -13,14 +13,17 @@ permissions:
   actions: read
 
 # Native arm64. The stage root and the kernel come from their own
-# workflows; this job downloads those artifacts. qemu-boot then starts
-# the kernel named by the image's BLS entry in qemu-system-aarch64 -M
-# virt. KVM is used when /dev/kvm works; the GitHub arm64 runner
-# otherwise uses TCG.
+# workflows for this same commit. The download step polls until those
+# runs succeed and records the run ids and SHAs. A missing same-commit
+# run fails the job. qemu-boot then starts the kernel named by the
+# image's BLS entry in qemu-system-aarch64 -M virt. KVM is used when
+# /dev/kvm works; the GitHub arm64 runner otherwise uses TCG.
 jobs:
   sd-image:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
+    # fetch_image_inputs.py waits up to 90 minutes for this commit's
+    # kernel and stage-root runs. The rest of the budget is the assemble.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 

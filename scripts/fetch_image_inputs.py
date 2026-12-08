@@ -1,15 +1,34 @@
 #!/usr/bin/env python3
 """Download the stage-root and kernel artifacts the SD image is built from.
 
-actions/download-artifact only sees the current workflow. The stage root
-and the kernel are built by their own workflows, so this asks `gh` for a
-successful run and downloads the named artifact. A successful run on main
-wins. Otherwise the newest successful run is used, which covers the gap
-while main's kernel job is still going and the same tree's artifact
-already exists from the pull request that landed it.
+The image is built from the kernel and stage-root runs for this same
+commit. Those workflows start with this one, and their artifacts are
+not visible until they finish, so this polls `gh` until both successful
+runs exist. A missing or failed same-commit run is a hard error. This
+does not take an older successful run from main in that case.
 
-Writes $WORK_DIR/inputs.env with ROOTFS, KERNEL_DIR, STAGE_RUN, and
-KERNEL_RUN. The image build reads that file.
+The wait is 90 minutes. Kernel builds here finish in about 25 minutes;
+the sd-image job's own timeout leaves room to assemble the image after
+that. Listing and downloading retry a few times so a blip in the
+Actions API does not fail the job.
+
+Reuse is explicit and only for inputs this commit does not change.
+Kernel inputs are `kernel/`, `scripts/build_kernel.py`,
+`.github/workflows/kernel.yml`, and `build/kernel.env`. Stage-root
+inputs are `scripts/build_stage_root.py`,
+`.github/workflows/stage-root.yml`, `build/pins.env`, and
+`keys/gentoo-release.asc`. When the diff touches none of those and no
+run for this commit shows up, the newest successful run on main (or the
+newest success, if main has none) is reused. The log, the job summary,
+and inputs.env all name that mode and the run id and SHA. An unknown
+diff is treated as a change, so the same-commit run is required.
+
+`select_run` is that reuse helper. `scripts/session_qemu.py` uses it
+too. The SD image path does not.
+
+Writes $WORK_DIR/inputs.env with the artifact paths, the input run ids
+and SHAs, and the selection mode. Appends the same record to
+$GITHUB_STEP_SUMMARY when Actions sets it.
 """
 
 from __future__ import annotations
@@ -33,6 +52,31 @@ from sd_layout import (  # noqa: E402
     STAGE_ARTIFACT,
 )
 
+# Kernel builds on main take about 25 minutes. 90 minutes covers a slow
+# runner without consuming the whole sd-image job.
+WAIT_SECONDS = 90 * 60
+# A same-commit run is created with this workflow. Wait this long before
+# deciding that an unchanged input was not built for this commit.
+REUSE_GRACE_SECONDS = 3 * 60
+POLL_SECONDS = 30
+RUN_FIELDS = "databaseId,headBranch,conclusion,headSha,status,event"
+
+# Files each producer reads. A commit that changes none of them may
+# reuse the last green artifact. The lists are the documentation of
+# that exception.
+KERNEL_INPUTS = (
+    "kernel/",
+    "scripts/build_kernel.py",
+    ".github/workflows/kernel.yml",
+    "build/kernel.env",
+)
+STAGE_INPUTS = (
+    "scripts/build_stage_root.py",
+    ".github/workflows/stage-root.yml",
+    "build/pins.env",
+    "keys/gentoo-release.asc",
+)
+
 
 class Fail(Exception):
     """A workflow run or an artifact download failed."""
@@ -54,7 +98,40 @@ def repo_name() -> str:
     return os.environ.get("GITHUB_REPOSITORY", "LardOn4Bacon/rp6-os")
 
 
+def wait_seconds() -> float:
+    raw = os.environ.get("RP6_INPUT_WAIT_SECONDS", "").strip()
+    if not raw:
+        return float(WAIT_SECONDS)
+    if not raw.isdigit() or int(raw) < 30:
+        die(f"RP6_INPUT_WAIT_SECONDS is {raw}")
+    return float(int(raw))
+
+
+def grace_seconds() -> float:
+    raw = os.environ.get("RP6_INPUT_REUSE_GRACE_SECONDS", "").strip()
+    if not raw:
+        return float(REUSE_GRACE_SECONDS)
+    if not raw.isdigit() or int(raw) < 0:
+        die(f"RP6_INPUT_REUSE_GRACE_SECONDS is {raw}")
+    return float(int(raw))
+
+
+def poll_seconds() -> float:
+    raw = os.environ.get("RP6_INPUT_POLL_SECONDS", "").strip()
+    if not raw:
+        return float(POLL_SECONDS)
+    if not raw.isdigit() or int(raw) < 5:
+        die(f"RP6_INPUT_POLL_SECONDS is {raw}")
+    return float(int(raw))
+
+
 def select_run(runs: list[dict], branch: str = "main") -> dict:
+    """Newest successful run, preferring `branch`.
+
+    The SD image does not use this as its default. Same-commit runs win.
+    This is the explicit reuse of an unchanged input, and the helper
+    session_qemu uses to find a kernel.
+    """
     success = [run for run in runs if run.get("conclusion") == "success"]
     if not success:
         raise Fail("no successful workflow run")
@@ -70,28 +147,32 @@ def gh_json(args: list[str]) -> object:
         print("+ gh " + " ".join(args), flush=True)
         proc = subprocess.run(["gh", *args], check=False, text=True, capture_output=True)
         if proc.returncode == 0:
-            return json.loads(proc.stdout)
+            try:
+                return json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                die(f"gh returned non-json\n{exc}")
         last = proc.stderr.strip()
         print(f"gh attempt {attempt} failed: {last}", flush=True)
         time.sleep(5 * attempt)
     die(f"gh failed\n{last}")
 
 
-def list_runs(workflow: str) -> list[dict]:
-    payload = gh_json(
-        [
-            "run",
-            "list",
-            "--repo",
-            repo_name(),
-            "--workflow",
-            workflow,
-            "--limit",
-            "20",
-            "--json",
-            "databaseId,headBranch,conclusion,headSha",
-        ]
-    )
+def list_runs(workflow: str, commit: str = "", limit: str = "20") -> list[dict]:
+    args = [
+        "run",
+        "list",
+        "--repo",
+        repo_name(),
+        "--workflow",
+        workflow,
+        "--limit",
+        limit,
+        "--json",
+        RUN_FIELDS,
+    ]
+    if commit:
+        args.extend(["--commit", commit])
+    payload = gh_json(args)
     if not isinstance(payload, list):
         die(f"{workflow} run list was not a list")
     return payload
@@ -129,10 +210,343 @@ def run_url(repo: str, run: dict) -> str:
     return f"https://github.com/{repo}/actions/runs/{run['databaseId']}"
 
 
-def fetch(work: Path) -> None:
+def run_done(run: dict) -> bool:
+    status = str(run.get("status") or "")
+    if status:
+        return status == "completed"
+    return bool(run.get("conclusion"))
+
+
+def files_touch(files: list[str] | None, prefixes: tuple[str, ...]) -> bool:
+    """True when `files` hits `prefixes`, or the diff is unknown.
+
+    Unknown means the same-commit run is required. Reuse is only for a
+    diff this function can see and that misses every prefix.
+    """
+    if files is None:
+        return True
+    for name in files:
+        for prefix in prefixes:
+            if prefix.endswith("/"):
+                if name.startswith(prefix):
+                    return True
+            elif name == prefix:
+                return True
+    return False
+
+
+def event_payload() -> dict:
+    path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+    if not path:
+        return {}
+    file = Path(path)
+    if not file.is_file():
+        return {}
+    try:
+        payload = json.loads(file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def target_sha() -> str:
+    override = os.environ.get("RP6_INPUT_SHA", "").strip()
+    if override:
+        return override
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if run_id:
+        payload = gh_json(["run", "view", run_id, "--repo", repo_name(), "--json", "headSha"])
+        if isinstance(payload, dict) and payload.get("headSha"):
+            return str(payload["headSha"])
+    event = event_payload()
+    pull = event.get("pull_request")
+    if isinstance(pull, dict):
+        head = (pull.get("head") or {}).get("sha")
+        if head:
+            return str(head)
+    sha = os.environ.get("GITHUB_SHA", "").strip()
+    if not sha:
+        die("no target commit (RP6_INPUT_SHA, GITHUB_RUN_ID, or GITHUB_SHA)")
+    return sha
+
+
+def changed_files(sha: str) -> list[str] | None:
+    """Files this commit changes, or None when that list is not trustworthy."""
     repo = repo_name()
-    stage_run = select_run(list_runs("stage-root.yml"))
-    kernel_run = select_run(list_runs("kernel.yml"))
+    event = event_payload()
+    pull = event.get("pull_request")
+    base = ""
+    if isinstance(pull, dict):
+        base = str((pull.get("base") or {}).get("sha") or "")
+    try:
+        if base:
+            payload = gh_json(
+                [
+                    "api",
+                    f"repos/{repo}/compare/{base}...{sha}",
+                    "--jq",
+                    "{files: [.files[].filename], truncated: .truncated}",
+                ]
+            )
+            if not isinstance(payload, dict) or payload.get("truncated"):
+                return None
+            files = payload.get("files")
+        else:
+            files = gh_json(
+                [
+                    "api",
+                    f"repos/{repo}/commits/{sha}",
+                    "--jq",
+                    "[.files[].filename]",
+                ]
+            )
+    except Fail as exc:
+        print(f"diff lookup failed, requiring same-sha inputs: {exc}", flush=True)
+        return None
+    if not isinstance(files, list) or any(not isinstance(item, str) for item in files):
+        return None
+    # The compare API caps the file list. A full page is not a complete diff.
+    if len(files) >= 300:
+        return None
+    return files
+
+
+def _same(runs: list[dict], sha: str) -> list[dict]:
+    return [run for run in runs if run.get("headSha") == sha]
+
+
+def _run_ref(run: dict) -> str:
+    rid = run.get("databaseId")
+    conclusion = run.get("conclusion") or run.get("status") or "unknown"
+    url = run_url(repo_name(), run) if rid else ""
+    return f"{rid} ({conclusion}) {url}".strip()
+
+
+def decide(
+    workflow: str,
+    runs: list[dict],
+    sha: str,
+    changed: bool,
+    elapsed: float,
+    timeout: float = WAIT_SECONDS,
+    grace: float = REUSE_GRACE_SECONDS,
+) -> tuple[str, dict | None, str]:
+    """Choose a run, or ask the caller to poll again.
+
+    Returns `("use", run, "same-sha")`, `("wait", None, reason)`, or
+    `("reuse", None, "reuse-unchanged")`. A failed same-commit run and a
+    timeout raise Fail. Neither path returns an older commit.
+    """
+    same = _same(runs, sha)
+    success = [run for run in same if run.get("conclusion") == "success" and run_done(run)]
+    if success:
+        return "use", success[0], "same-sha"
+    pending = [run for run in same if not run_done(run)]
+    failed = [
+        run
+        for run in same
+        if run_done(run) and run.get("conclusion") not in ("success", "skipped")
+    ]
+    if not pending and not failed and same and all(run.get("conclusion") == "skipped" for run in same):
+        if changed:
+            refs = "; ".join(_run_ref(run) for run in same)
+            raise Fail(
+                f"{workflow} for {sha} was skipped: {refs}. Refusing to use an older commit."
+            )
+        return "reuse", None, "reuse-unchanged"
+    if failed and not pending:
+        refs = "; ".join(_run_ref(run) for run in failed)
+        raise Fail(
+            f"{workflow} run for {sha} concluded without success: {refs}. "
+            "Refusing to use an older commit."
+        )
+    waiting = pending or changed or elapsed < grace
+    if waiting:
+        if elapsed >= timeout:
+            detail = ", ".join(_run_ref(run) for run in same) or "no run for this sha"
+            raise Fail(
+                f"timed out after {int(timeout)}s waiting for a successful {workflow} "
+                f"run for {sha} ({detail}). Refusing to use an older commit."
+            )
+        if pending:
+            return "wait", None, "pending"
+        if changed:
+            return "wait", None, "changed"
+        return "wait", None, "grace"
+    return "reuse", None, "reuse-unchanged"
+
+
+def reuse_unchanged(workflow: str, sha: str) -> dict:
+    try:
+        run = select_run(list_runs(workflow))
+    except Fail as exc:
+        raise Fail(
+            f"{workflow}: this commit does not touch those inputs, no run for {sha} "
+            f"appeared, and there is no successful run to reuse. {exc}"
+        ) from exc
+    reused = str(run.get("headSha", ""))
+    if reused == sha:
+        print(f"{workflow}: same-sha run {run['databaseId']} sha {sha}", flush=True)
+        return run
+    print(
+        f"{workflow}: reuse-unchanged run {run['databaseId']} sha {reused} "
+        f"for commit {sha}. This commit does not touch that workflow's inputs, "
+        "and no same-sha run appeared. Recorded as reuse-unchanged.",
+        flush=True,
+    )
+    return run
+
+
+def poll_once(workflow: str, sha: str, changed: bool, elapsed: float) -> tuple[dict | None, str]:
+    timeout = wait_seconds()
+    try:
+        runs = list_runs(workflow, commit=sha)
+    except Fail as exc:
+        print(f"{workflow}: listing runs failed: {exc}", flush=True)
+        if elapsed >= timeout:
+            die(
+                f"timed out after {int(timeout)}s waiting for a successful {workflow} "
+                f"run for {sha}. Last error: {exc}. Refusing to use an older commit."
+            )
+        return None, "list-failed"
+    action, chosen, reason = decide(
+        workflow, runs, sha, changed, elapsed, timeout=timeout, grace=grace_seconds()
+    )
+    if action == "wait":
+        if runs:
+            detail = ", ".join(
+                f"{run.get('databaseId')}={run.get('status') or '?'}/{run.get('conclusion') or '-'}"
+                for run in runs
+            )
+        else:
+            detail = reason
+        print(f"waiting for {workflow} {sha}: {detail} elapsed={int(elapsed)}s", flush=True)
+        return None, reason
+    if action == "reuse":
+        if changed:
+            die(f"{workflow} inputs changed and no same-sha run was available")
+        chosen = reuse_unchanged(workflow, sha)
+        why = "same-sha" if str(chosen.get("headSha", "")) == sha else "reuse-unchanged"
+        if why != "same-sha" and str(chosen.get("headSha", "")) == "":
+            die(f"{workflow} reuse run {chosen.get('databaseId')} has no sha")
+        return chosen, why
+    if chosen is None:
+        die(f"{workflow} chose a run without a record")
+    got = str(chosen.get("headSha", ""))
+    if got != sha:
+        die(f"{workflow} selected run {chosen.get('databaseId')} sha {got}, wanted {sha}")
+    print(f"{workflow}: same-sha run {chosen['databaseId']} sha {got}", flush=True)
+    return chosen, "same-sha"
+
+
+def wait_for_inputs(
+    sha: str, stage_changed: bool, kernel_changed: bool
+) -> tuple[dict, str, dict, str]:
+    """Poll stage-root and kernel together so a failure in either shows up."""
+    started = time.monotonic()
+    stage_run: dict | None = None
+    kernel_run: dict | None = None
+    stage_why = ""
+    kernel_why = ""
+    while stage_run is None or kernel_run is None:
+        elapsed = time.monotonic() - started
+        if stage_run is None:
+            stage_run, stage_why = poll_once("stage-root.yml", sha, stage_changed, elapsed)
+            if stage_run is not None and stage_changed and stage_why != "same-sha":
+                die(f"stage-root.yml inputs changed but selection was {stage_why}")
+        if kernel_run is None:
+            kernel_run, kernel_why = poll_once("kernel.yml", sha, kernel_changed, elapsed)
+            if kernel_run is not None and kernel_changed and kernel_why != "same-sha":
+                die(f"kernel.yml inputs changed but selection was {kernel_why}")
+        if stage_run is not None and kernel_run is not None:
+            return stage_run, stage_why, kernel_run, kernel_why
+        time.sleep(poll_seconds())
+    die("stopped waiting without both inputs")
+
+
+def provenance_lines(
+    sha: str,
+    stage: dict,
+    stage_why: str,
+    kernel: dict,
+    kernel_why: str,
+) -> list[tuple[str, str]]:
+    repo = repo_name()
+    return [
+        ("input_sha", sha),
+        ("stage_run_id", str(stage["databaseId"])),
+        ("stage_sha", str(stage.get("headSha", ""))),
+        ("stage_select", stage_why),
+        ("stage_run", run_url(repo, stage)),
+        ("kernel_run_id", str(kernel["databaseId"])),
+        ("kernel_sha", str(kernel.get("headSha", ""))),
+        ("kernel_select", kernel_why),
+        ("kernel_run", run_url(repo, kernel)),
+    ]
+
+
+def format_summary(lines: list[tuple[str, str]]) -> str:
+    by_key = dict(lines)
+    rows = []
+    notes = []
+    for label, prefix in (("stage-root", "stage"), ("kernel", "kernel")):
+        select = by_key[f"{prefix}_select"]
+        run_id = by_key[f"{prefix}_run_id"]
+        url = by_key[f"{prefix}_run"]
+        got = by_key[f"{prefix}_sha"]
+        rows.append(f"| {label} | {select} | [{run_id}]({url}) | `{got}` |")
+        if select == "reuse-unchanged":
+            notes.append(
+                f"{label}: explicit reuse of run {run_id} sha {got} "
+                "because this commit does not change those inputs."
+            )
+        elif got != by_key["input_sha"]:
+            notes.append(f"{label}: sha {got} does not match {by_key['input_sha']}")
+    note = ("\n".join(notes) + "\n\n") if notes else ""
+    plain = "".join(f"{key}={value}\n" for key, value in lines)
+    return (
+        "### SD image inputs\n\n"
+        "| input | selection | run | sha |\n"
+        "| --- | --- | --- | --- |\n"
+        + "\n".join(rows)
+        + "\n\n"
+        + note
+        + "```\n"
+        + plain
+        + "```\n"
+    )
+
+
+def inputs_env_text(provenance: list[tuple[str, str]], rootfs: str, kernel_dir: str) -> str:
+    """Uppercase keys. build_sd_image.load_inputs matches INPUT_SHA, not input_sha."""
+    rows = [(key.upper(), value) for key, value in provenance]
+    rows.extend([("ROOTFS", rootfs), ("KERNEL_DIR", kernel_dir)])
+    return "".join(f"{key}={value}\n" for key, value in rows)
+
+
+def write_job_summary(text: str) -> None:
+    path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(text)
+    except OSError as exc:
+        die(f"could not write the job summary: {exc}")
+
+
+def fetch(work: Path) -> None:
+    sha = target_sha()
+    print(f"input_sha={sha}", flush=True)
+    files = changed_files(sha)
+    stage_changed = files_touch(files, STAGE_INPUTS)
+    kernel_changed = files_touch(files, KERNEL_INPUTS)
+    print(
+        f"stage_inputs_changed={str(stage_changed).lower()} "
+        f"kernel_inputs_changed={str(kernel_changed).lower()}",
+        flush=True,
+    )
+    stage_run, stage_why, kernel_run, kernel_why = wait_for_inputs(sha, stage_changed, kernel_changed)
     stage_dir = work / "in" / STAGE_ARTIFACT
     kernel_dir = work / "in" / KERNEL_ARTIFACT
     download(int(stage_run["databaseId"]), STAGE_ARTIFACT, stage_dir)
@@ -143,21 +557,23 @@ def fetch(work: Path) -> None:
     for name in ("Image", DTB_FILE, MODULES_TAR):
         if not (kernel_dir / name).is_file():
             die(f"kernel artifact has no {name}")
-    stage_url = run_url(repo, stage_run)
-    kernel_url = run_url(repo, kernel_run)
-    text = "\n".join(
-        [
-            f"ROOTFS={rootfs}",
-            f"KERNEL_DIR={kernel_dir}",
-            f"STAGE_RUN={stage_url}",
-            f"KERNEL_RUN={kernel_url}",
-            f"STAGE_SHA={stage_run.get('headSha', '')}",
-            f"KERNEL_SHA={kernel_run.get('headSha', '')}",
-            "",
-        ]
-    )
+    lines = provenance_lines(sha, stage_run, stage_why, kernel_run, kernel_why)
+    text = inputs_env_text(lines, str(rootfs), str(kernel_dir))
     (work / "inputs.env").write_text(text, encoding="utf-8")
+    summary = format_summary(provenance_lines(sha, stage_run, stage_why, kernel_run, kernel_why))
+    write_job_summary(summary)
+    print(summary, end="", flush=True)
     print(text, end="", flush=True)
+
+
+def _run(rid: int, sha: str, conclusion: str, status: str = "completed", branch: str = "main") -> dict:
+    return {
+        "databaseId": rid,
+        "headSha": sha,
+        "headBranch": branch,
+        "conclusion": conclusion,
+        "status": status,
+    }
 
 
 def self_test() -> None:
@@ -183,6 +599,108 @@ def self_test() -> None:
         pass
     else:
         die("select_run accepted a failed run")
+
+    if WAIT_SECONDS < 45 * 60:
+        die("wait for same-sha runs is under 45 minutes")
+    if WAIT_SECONDS > 150 * 60:
+        die("input wait leaves no time to assemble the image")
+    if REUSE_GRACE_SECONDS < 60:
+        die("reuse grace is under a minute")
+    if POLL_SECONDS < 5:
+        die("poll interval is too fast")
+    workflow = (REPO / ".github" / "workflows" / "sd-image.yml").read_text(encoding="utf-8")
+    first_timeout = workflow.split("timeout-minutes:", 1)[1].splitlines()[0].strip()
+    if first_timeout != "180":
+        die(f"sd-image job timeout is {first_timeout}")
+    stage_workflow = (REPO / ".github" / "workflows" / "stage-root.yml").read_text(encoding="utf-8")
+    if 'branches: [main, "cursor/**"]' not in stage_workflow:
+        die("stage-root does not run on cursor branches")
+
+    old = _run(4, "old", "success")
+    fresh = _run(25, "new", "success")
+    racing = [old, _run(25, "new", "", status="in_progress")]
+    action, chosen, reason = decide("kernel.yml", racing, "new", True, 0, timeout=100, grace=10)
+    if action != "wait" or chosen is not None or reason != "pending":
+        die(f"in-progress same-sha run was not a wait: {action} {chosen} {reason}")
+    action, chosen, reason = decide("kernel.yml", [old, fresh], "new", True, 0, timeout=100, grace=10)
+    if action != "use" or chosen is None or chosen["databaseId"] != 25 or reason != "same-sha":
+        die(f"same-sha success lost to an older main run: {action} {chosen} {reason}")
+    try:
+        decide("kernel.yml", [old, _run(8, "new", "failure")], "new", False, 0, timeout=100, grace=10)
+    except Fail as exc:
+        if "8" not in str(exc) or "Refusing to use an older commit" not in str(exc):
+            die(f"failed same-sha run was unclear: {exc}")
+    else:
+        die("failed same-sha run fell back to an older commit")
+    try:
+        decide("kernel.yml", [old], "new", True, 100, timeout=100, grace=10)
+    except Fail as exc:
+        if "timed out" not in str(exc) or "Refusing to use an older commit" not in str(exc):
+            die(f"timeout did not refuse an older commit: {exc}")
+    else:
+        die("timeout accepted an older commit")
+    action, chosen, reason = decide("kernel.yml", [old], "new", False, 0, timeout=100, grace=10)
+    if action != "wait" or reason != "grace":
+        die(f"unchanged inputs reused before the grace period: {action} {reason}")
+    action, chosen, reason = decide("kernel.yml", [old], "new", False, 10, timeout=100, grace=10)
+    if action != "reuse" or reason != "reuse-unchanged":
+        die(f"unchanged inputs did not reuse explicitly: {action} {reason}")
+    action, chosen, reason = decide(
+        "kernel.yml",
+        [old, _run(25, "new", "", status="queued")],
+        "new",
+        False,
+        50,
+        timeout=100,
+        grace=10,
+    )
+    if action != "wait" or reason != "pending":
+        die(f"queued same-sha run was reused: {action} {reason}")
+    action, chosen, reason = decide(
+        "kernel.yml", [old, _run(11, "new", "skipped")], "new", False, 0, timeout=100, grace=10
+    )
+    if action != "reuse" or reason != "reuse-unchanged":
+        die(f"skipped unchanged workflow did not reuse: {action} {reason}")
+    try:
+        decide("kernel.yml", [_run(11, "new", "skipped")], "new", True, 0, timeout=100, grace=10)
+    except Fail as exc:
+        if "skipped" not in str(exc) or "Refusing to use an older commit" not in str(exc):
+            die(f"skipped changed workflow was unclear: {exc}")
+    else:
+        die("skipped changed workflow reused an older commit")
+    if not files_touch(None, KERNEL_INPUTS):
+        die("unknown diff was treated as unchanged")
+    if not files_touch(["kernel/rp6.fragment"], KERNEL_INPUTS):
+        die("kernel fragment was treated as unchanged")
+    if files_touch(["README.md", "scripts/qemu_boot.py"], KERNEL_INPUTS):
+        die("docs and qemu-boot were treated as kernel inputs")
+    if files_touch(["scripts/build_stage_root.py"], KERNEL_INPUTS):
+        die("stage-root script was treated as a kernel input")
+    if not files_touch(["keys/gentoo-release.asc"], STAGE_INPUTS):
+        die("stage signing key was treated as unchanged")
+    if files_touch(["overlay/profiles/repo_name"], STAGE_INPUTS):
+        die("overlay was treated as a stage-root input")
+
+    lines = provenance_lines("new", fresh, "same-sha", _run(26, "new", "success"), "same-sha")
+    summary = format_summary(lines)
+    if "25" not in summary or "26" not in summary or "same-sha" not in summary or "input_sha=new" not in summary:
+        die(f"summary dropped a run id or sha\n{summary}")
+    reused = format_summary(provenance_lines("new", old, "reuse-unchanged", fresh, "same-sha"))
+    if "reuse-unchanged" not in reused or "explicit reuse" not in reused or "sha old" not in reused:
+        die(f"reuse summary was not explicit\n{reused}")
+    env_text = inputs_env_text(lines, "/tmp/r", "/tmp/k")
+    found: dict[str, str] = {}
+    for raw in env_text.splitlines():
+        key, value = raw.split("=", 1)
+        found[key] = value
+    from build_sd_image import PROVENANCE, check_provenance  # noqa: E402
+
+    missing = [key for key in PROVENANCE if key not in found]
+    if missing:
+        die(f"inputs.env keys do not match the image manifest reader: {missing}")
+    check_provenance(found)
+    if found["ROOTFS"] != "/tmp/r" or found["KERNEL_DIR"] != "/tmp/k" or found["INPUT_SHA"] != "new":
+        die(f"inputs.env dropped a path or the target sha\n{env_text}")
     print("self-test ok", flush=True)
 
 

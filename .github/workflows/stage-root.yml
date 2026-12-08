@@ -3,7 +3,9 @@ name: stage-root
 on:
   pull_request:
   push:
-    branches: [main]
+    # cursor/** matches kernel.yml and sd-image.yml. A branch push has to
+    # publish a stage root for that commit. sd-image waits for it.
+    branches: [main, "cursor/**"]
 
 permissions:
   contents: read

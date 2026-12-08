@@ -120,6 +120,38 @@ def sha256_file(path: Path) -> str:
     return hasher.hexdigest()
 
 
+PROVENANCE = (
+    "INPUT_SHA",
+    "STAGE_RUN",
+    "STAGE_RUN_ID",
+    "STAGE_SHA",
+    "STAGE_SELECT",
+    "KERNEL_RUN",
+    "KERNEL_RUN_ID",
+    "KERNEL_SHA",
+    "KERNEL_SELECT",
+)
+
+
+def check_provenance(found: dict[str, str]) -> None:
+    missing = [key for key in PROVENANCE if not found.get(key)]
+    if missing:
+        die(f"inputs.env is missing {', '.join(missing)}")
+    target = found["INPUT_SHA"]
+    for label, select_key, sha_key in (
+        ("stage", "STAGE_SELECT", "STAGE_SHA"),
+        ("kernel", "KERNEL_SELECT", "KERNEL_SHA"),
+    ):
+        select = found[select_key]
+        if select not in ("same-sha", "reuse-unchanged"):
+            die(f"{select_key} is {select}")
+        got = found[sha_key]
+        if select == "same-sha" and got != target:
+            die(f"{label} was marked same-sha but {sha_key} is {got}, input is {target}")
+        if select == "reuse-unchanged" and got == target:
+            die(f"{label} was marked reuse-unchanged but {sha_key} is the target commit")
+
+
 def load_inputs(work: Path) -> dict[str, str]:
     found: dict[str, str] = {}
     pin = work / "inputs.env"
@@ -135,6 +167,8 @@ def load_inputs(work: Path) -> dict[str, str]:
             found[key] = os.environ[key]
     if "ROOTFS" not in found or "KERNEL_DIR" not in found:
         die("ROOTFS and KERNEL_DIR are required (fetch_image_inputs.py writes them)")
+    if any(found.get(key) for key in ("STAGE_RUN", "INPUT_SHA", "KERNEL_RUN")):
+        check_provenance(found)
     return found
 
 
@@ -672,8 +706,15 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         ("gamepad_udev_rule", "none"),
         ("qemu", "qemu-boot-job"),
         ("device_test", "not-run"),
+        ("input_sha", inputs.get("INPUT_SHA", "")),
         ("stage_run", inputs.get("STAGE_RUN", "")),
+        ("stage_run_id", inputs.get("STAGE_RUN_ID", "")),
+        ("stage_sha", inputs.get("STAGE_SHA", "")),
+        ("stage_select", inputs.get("STAGE_SELECT", "")),
         ("kernel_run", inputs.get("KERNEL_RUN", "")),
+        ("kernel_run_id", inputs.get("KERNEL_RUN_ID", "")),
+        ("kernel_sha", inputs.get("KERNEL_SHA", "")),
+        ("kernel_select", inputs.get("KERNEL_SELECT", "")),
     ]
     text = "".join(f"{key}={value}\n" for key, value in rows)
     (out / "sd-image-manifest.txt").write_text(text, encoding="utf-8")
@@ -782,6 +823,70 @@ def self_test() -> None:
         die("sd-image workflow does not boot the image")
     if 'branches: [main, "cursor/**"]' not in workflow:
         die("sd-image workflow does not run on cursor branches")
+    if "sd-image-manifest.txt" not in workflow:
+        die("sd-image workflow does not upload the manifest")
+    sample = Path("/tmp/rp6-os-inputs-selftest")
+    if sample.exists():
+        shutil.rmtree(sample)
+    sample.mkdir()
+    (sample / "inputs.env").write_text(
+        "ROOTFS=/tmp/r\nKERNEL_DIR=/tmp/k\nSTAGE_RUN=https://example.test/1\n",
+        encoding="utf-8",
+    )
+    try:
+        load_inputs(sample)
+    except Fail:
+        pass
+    else:
+        die("inputs.env without run ids was accepted")
+    (sample / "inputs.env").write_text(
+        "\n".join(
+            [
+                "ROOTFS=/tmp/r",
+                "KERNEL_DIR=/tmp/k",
+                "INPUT_SHA=abc",
+                "STAGE_RUN=https://example.test/1",
+                "STAGE_RUN_ID=1",
+                "STAGE_SHA=older",
+                "STAGE_SELECT=same-sha",
+                "KERNEL_RUN=https://example.test/2",
+                "KERNEL_RUN_ID=2",
+                "KERNEL_SHA=abc",
+                "KERNEL_SELECT=same-sha",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    try:
+        load_inputs(sample)
+    except Fail:
+        pass
+    else:
+        die("same-sha stage input with a different sha was accepted")
+    (sample / "inputs.env").write_text(
+        "\n".join(
+            [
+                "ROOTFS=/tmp/r",
+                "KERNEL_DIR=/tmp/k",
+                "INPUT_SHA=abc",
+                "STAGE_RUN=https://example.test/1",
+                "STAGE_RUN_ID=1",
+                "STAGE_SHA=abc",
+                "STAGE_SELECT=same-sha",
+                "KERNEL_RUN=https://example.test/2",
+                "KERNEL_RUN_ID=2",
+                "KERNEL_SHA=abc",
+                "KERNEL_SELECT=same-sha",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_inputs(sample)
+    if loaded["STAGE_RUN_ID"] != "1" or loaded["KERNEL_SHA"] != "abc" or loaded["INPUT_SHA"] != "abc":
+        die("inputs.env provenance was dropped")
+    shutil.rmtree(sample)
     session = (REPO / "boot" / "rp6-session-user").read_text(encoding="utf-8")
     if "gamescope -e -- steam -gamepadui" not in session or "--backend headless" not in session:
         die("session command drifted")
