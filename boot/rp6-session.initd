@@ -1,0 +1,68 @@
+#!/sbin/openrc-run
+# Autologin user gamer on tty1 and start the Gamescope session.
+#
+# tty1's inittab getty is commented out when the image is built, so this
+# service owns that terminal. agetty --autologin passes -f to login.
+# login's PAM stack, with elogind enabled on pambase, opens the seat and
+# sets XDG_RUNTIME_DIR. That is the OpenRC path in PLATFORM.md's agetty
+# fallback. greetd is not installed: this kiosk never draws a greeter.
+#
+# gamescope 3.17.1 (src/main.cpp) documents:
+#   -e, --steam                 enable Steam integration
+#   --backend headless          no window, no DRM output
+# The device command is: gamescope -e -- steam -gamepadui
+# Steam's -gamepadui is the current Big Picture / Deck UI flag.
+# QEMU virt (compatible linux,dummy-virt) uses --backend headless and
+# does not download Steam. The service prints RP6OS_SESSION_LAUNCH
+# before gamescope initializes its backend. Full compositing is
+# untested here; Turnip on the device is that path.
+# That boot is -display none, so tty1 has no reader. agetty would return
+# without running the login, and rp6-ready would power off. The virt
+# path starts the same user script with su and waits for it.
+#
+# If /usr/bin/gamescope is absent, this returns immediately so the stage
+# image's qemu-boot still reaches RP6OS_READY.
+
+description="Autologin gamer on tty1 into gamescope"
+
+depend() {
+	after local
+	before rp6-ready
+	use elogind dbus
+}
+
+start() {
+	if [ ! -x /usr/bin/gamescope ]; then
+		printf 'RP6OS_SESSION_DEFERRED reason=no-gamescope\n' >/dev/console
+		return 0
+	fi
+	printf 'RP6OS_SESSION_START\n' >/dev/console
+	if [ -x /etc/init.d/elogind ]; then
+		rc-service elogind start
+	fi
+	# QEMU virt's serial console is ttyAMA0. tty1 exists and is a char
+	# device, but -display none gives agetty nothing to log in on.
+	# /dev/console is mode 600. Only this virt path opens it for gamer.
+	# The device login uses agetty and does not change that mode.
+	if rp6_qemu_virt; then
+		chmod a+rw /dev/console 2>/dev/null || true
+		printf 'RP6OS_SESSION_QEMU_SU\n' >/dev/console
+		su - gamer -c /usr/libexec/rp6-session-user
+		return $?
+	fi
+	if [ -c /dev/tty1 ]; then
+		agetty --autologin gamer --noclear tty1 linux
+		return $?
+	fi
+	printf 'RP6OS_SESSION_NO_TTY1\n' >/dev/console
+	su - gamer -c /usr/libexec/rp6-session-user
+	return $?
+}
+
+rp6_qemu_virt() {
+	compat=/sys/firmware/devicetree/base/compatible
+	if [ ! -r "$compat" ]; then
+		return 1
+	fi
+	tr '\0' '\n' <"$compat" | grep -a -qx 'linux,dummy-virt'
+}

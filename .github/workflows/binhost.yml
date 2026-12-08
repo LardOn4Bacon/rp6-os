@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 # Native arm64, not crossdev and not qemu-user. Public repositories can
 # use the ubuntu-24.04-arm hosted runner (4 vCPU). crossdev would spend
@@ -16,7 +17,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -25,6 +26,13 @@ jobs:
 
       - name: Install zstd
         run: sudo apt-get update && sudo apt-get install -y zstd
+
+      # Fail here, before any compile, when the package set does not
+      # resolve. The same check also runs at the start of the build.
+      - name: Resolve the package graph
+        env:
+          WORK_DIR: ${{ runner.temp }}/rp6-os-binhost
+        run: python3 scripts/binhost.py pretend
 
       - name: Build GPKG binhost
         env:
@@ -54,10 +62,18 @@ jobs:
           path: ${{ runner.temp }}/rp6-os-binhost/out/manifest.txt
           if-no-files-found: error
 
+      - name: Upload QEMU lavapipe binhost
+        uses: actions/upload-artifact@v4
+        with:
+          name: binhost-qemu-lavapipe
+          path: ${{ runner.temp }}/rp6-os-binhost/out/qemu-lavapipe
+          if-no-files-found: error
+          compression-level: 0
+
   install:
     needs: build
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -82,3 +98,53 @@ jobs:
           BINHOST_DIR: ${{ github.workspace }}/binhost
           ROOTFS: ${{ github.workspace }}/stage-root/rp6-os-arm64-openrc-rootfs.tar.zst
         run: python3 scripts/binhost.py install
+
+  # QEMU virt, TCG when /dev/kvm is absent. gamescope --backend headless
+  # prints RP6OS_SESSION_UP. Steam is not downloaded. The SD image's own
+  # firmware boot stays in the sd-image workflow.
+  session-qemu:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: QEMU and image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm zstd e2fsprogs rsync
+
+      - name: Download binhost
+        uses: actions/download-artifact@v4
+        with:
+          name: binhost-arm64-openrc
+          path: binhost
+
+      - name: Download stage root
+        uses: actions/download-artifact@v4
+        with:
+          name: binhost-stage-root
+          path: stage-root
+
+      - name: Download QEMU lavapipe binhost
+        uses: actions/download-artifact@v4
+        with:
+          name: binhost-qemu-lavapipe
+          path: qemu-lavapipe
+
+      - name: Boot the gamescope session
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORK_DIR: ${{ runner.temp }}/rp6-os-session
+          BINHOST_DIR: ${{ github.workspace }}/binhost
+          QEMU_LAVAPIPE_DIR: ${{ github.workspace }}/qemu-lavapipe
+          ROOTFS: ${{ github.workspace }}/stage-root/rp6-os-arm64-openrc-rootfs.tar.zst
+        run: python3 scripts/session_qemu.py
+
+      - name: Upload session serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-qemu
+          path: ${{ runner.temp }}/rp6-os-session/out/
+          if-no-files-found: ignore

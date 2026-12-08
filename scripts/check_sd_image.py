@@ -309,6 +309,30 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
         die(f"{slot_name} rp6-ready is not in the default runlevel")
     if os.readlink(link) != "/etc/init.d/rp6-ready":
         die(f"{slot_name} rp6-ready symlink is {os.readlink(link)}")
+    session = slot / "etc" / "init.d" / "rp6-session"
+    if session.read_bytes() != (REPO / "boot" / "rp6-session.initd").read_bytes():
+        die(f"{slot_name} rp6-session does not match boot/rp6-session.initd")
+    session_link = slot / "etc" / "runlevels" / "default" / "rp6-session"
+    if not session_link.is_symlink() or os.readlink(session_link) != "/etc/init.d/rp6-session":
+        die(f"{slot_name} rp6-session is not in the default runlevel")
+    user_script = (slot / "usr" / "libexec" / "rp6-session-user").read_text(encoding="utf-8")
+    if "gamescope -e -- steam -gamepadui" not in user_script:
+        die(f"{slot_name} session is missing the Big Picture command")
+    if "--backend headless" not in user_script:
+        die(f"{slot_name} session is missing the QEMU headless backend")
+    if "box64" in user_script.casefold():
+        die(f"{slot_name} session names box64")
+    bootstrap = slot / "usr" / "libexec" / "rp6-steam-bootstrap"
+    if not bootstrap.is_file() or b"steam_client_linuxarm64" not in bootstrap.read_bytes():
+        die(f"{slot_name} is missing the Steam bootstrap")
+    if b"gamer:" not in (slot / "etc" / "passwd").read_bytes():
+        die(f"{slot_name} has no gamer user")
+    inittab = (slot / "etc" / "inittab").read_text(encoding="utf-8")
+    for line in inittab.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#") or "agetty" not in line or "tty1" not in line:
+            continue
+        die(f"{slot_name} still respawns agetty on tty1")
     modroot = slot / "usr" / "lib" / "modules"
     if not modroot.is_dir():
         die(f"{slot_name} has no usr/lib/modules")

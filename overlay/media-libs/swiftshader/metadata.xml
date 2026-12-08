@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="project">
+		<email>rp6-os@localhost</email>
+		<name>rp6-os</name>
+	</maintainer>
+	<upstream>
+		<remote-id type="github">google/swiftshader</remote-id>
+	</upstream>
+	<longdescription>
+		CPU Vulkan ICD used only so gamescope's headless backend can start
+		under QEMU virt. The device path is Mesa Turnip. Apache-2.0, Google.
+	</longdescription>
+</pkgmetadata>
