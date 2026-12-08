@@ -383,6 +383,31 @@ def grub_modules_present(root: Path) -> bool:
     return all((directory / f"{name}.mod").is_file() for name in REQUIRED_GRUB_MODULES)
 
 
+def omit_portage_tree(root: Path) -> int:
+    """Drop the ebuild checkout from the card.
+
+    The snapshot is already recorded in etc/rp6-os-stage-pin and in the
+    stage-root artifact. Copying it into both slots fills the CI disk:
+    it is about 160k files. The Pocket 6 does not run a compiler.
+    """
+    repo = root / "var" / "db" / "repos" / "gentoo"
+    if not repo.exists() and not repo.is_symlink():
+        return 0
+    used = du_bytes(repo) if repo.is_dir() and not repo.is_symlink() else 0
+    if repo.is_symlink() or repo.is_file():
+        repo.unlink()
+    elif repo.exists():
+        shutil.rmtree(repo)
+    repo.mkdir(parents=True)
+    note = repo / "OMITTED"
+    note.write_text(
+        "The Gentoo ebuild tree is not on this card. "
+        "The snapshot id is in /etc/rp6-os-stage-pin.\n",
+        encoding="utf-8",
+    )
+    return used
+
+
 def cleanup_build_debris(root: Path) -> None:
     for rel in (
         "var/tmp/portage",
@@ -546,6 +571,11 @@ class GrubInvoker:
         return blob
 
 
+def _rsync_tail(text: str) -> str:
+    lines = (text or "").splitlines()
+    return "\n".join(lines[-20:])
+
+
 def rsync_root(src: Path, dest: Path) -> str:
     excludes = [
         "--exclude=/proc/**",
@@ -562,9 +592,14 @@ def rsync_root(src: Path, dest: Path) -> str:
     proc = run(base[:2] + ["-A", "-X", *base[2:]], capture_output=True)
     if proc.returncode == 0:
         return "preserved"
-    print(proc.stderr, end="", flush=True)
+    err = proc.stderr or ""
+    if "No space left" in err:
+        die(f"rsync filled the disk\n{_rsync_tail(err)}")
     print("rsync could not copy xattrs; copying without them", flush=True)
-    require(base, capture_output=True)
+    print(_rsync_tail(err), flush=True)
+    proc = run(base, capture_output=True)
+    if proc.returncode != 0:
+        die(f"rsync failed ({proc.returncode})\n{_rsync_tail(proc.stderr or '')}")
     return "no-xattrs"
 
 
@@ -647,6 +682,8 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
             mounts.close()
             restore_resolv(root, saved)
     cleanup_build_debris(root)
+    portage_omitted = omit_portage_tree(root)
+    print(f"omitted portage tree bytes={portage_omitted}", flush=True)
     require_tool(root, "grub-editenv")
     require_tool(root, "grub-mkimage")
     packages = sorted(path.name for path in (root / "var" / "db" / "pkg" / "sys-boot").glob("grub-*"))
@@ -654,7 +691,9 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         die("vdb has no sys-boot/grub after emerge")
 
     used = du_bytes(root)
-    root_bytes = int(used * 1.30) + 384 * 1024 * 1024
+    # 15% plus 128 MiB. The previous 30% plus 384 MiB, with the ebuild
+    # tree still in the root, made the image larger than the runner disk.
+    root_bytes = int(used * 1.15) + 128 * 1024 * 1024
     root_bytes += (1024 * 1024) - (root_bytes % (1024 * 1024))
     root_mib = root_bytes // (1024 * 1024)
     root_sectors = mib_to_sectors(root_mib)
@@ -742,6 +781,8 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         mounts.append(slot_b)
         require(["mount", "-t", "ext4", parts[3], str(data)])
         mounts.append(data)
+        print("disk before copy", flush=True)
+        run(["df", "-h", str(work)])
         print("copy root slot A", flush=True)
         xattrs = rsync_root(root, slot_a)
         print("copy root slot B", flush=True)
@@ -845,6 +886,8 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         ("root_mib", str(root_mib)),
         ("data_mib", layout["DATA_MIB"]),
         ("root_used_bytes", str(used)),
+        ("portage_tree", "omitted"),
+        ("portage_tree_bytes", str(portage_omitted)),
         ("kernel_release", release),
         ("image_sha256_input", sha256_file(image_path)),
         ("dtb_sha256_input", sha256_file(dtb_path)),
