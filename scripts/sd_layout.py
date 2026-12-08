@@ -1,4 +1,4 @@
-"""Shared layout, GRUB text, and header checks for the phase 1 SD image."""
+"""Shared layout, BLS entries, and header checks for the phase 1 SD image."""
 
 from __future__ import annotations
 
@@ -9,14 +9,20 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 LAYOUT_PATH = REPO / "build" / "sd-image.env"
-GRUB_TEMPLATE = REPO / "boot" / "grub.cfg.in"
 AARCH64_MACHINE = 183
 PE_MACHINE_ARM64 = 0xAA64
 ARM64_IMAGE_MAGIC = b"ARM\x64"
 FDT_MAGIC = b"\xd0\x0d\xfe\xed"
-GRUBENV_SIGNATURE = b"# GRUB Environment Block\n"
-GRUBENV_SIZE = 1024
 PANEL_COMPATIBLE = b"retroidpocket,rp6-panel"
+# Root model property of qcs8550-retroidpocket-rp6.dts. OpenABL's Device
+# model menu shows this string.
+MODEL_NAME = "Retroid Pocket 6"
+# Added only on the QEMU command line so the serial log has a reader.
+# It is not part of the BLS options the device boots.
+QEMU_CONSOLE = "console=ttyAMA0"
+DEFAULT_PATTERN = "rp6os-a*"
+LOADER_CONF = "default rp6os-a*\n"
+DTB_REL = ("dtbs", "qcom", "qcs8550-retroidpocket-rp6.dtb")
 ARTIFACT_NAME = "rp6-os-sd.img.zst"
 RAW_NAME = "rp6-os-sd.img"
 STAGE_ARTIFACT = "stage-root-arm64-openrc"
@@ -26,11 +32,9 @@ DTB_FILE = "qcs8550-retroidpocket-rp6.dtb"
 MODULES_TAR = "rp6-modules.tar.zst"
 
 LAYOUT_KEYS = (
-    "DISK_UUID",
-    "ESP_PARTUUID",
-    "ROOT_A_PARTUUID",
-    "ROOT_B_PARTUUID",
-    "DATA_PARTUUID",
+    "DISK_ID",
+    "ESP_MBR_TYPE",
+    "LINUX_MBR_TYPE",
     "ROOT_A_FS_UUID",
     "ROOT_B_FS_UUID",
     "DATA_FS_UUID",
@@ -39,21 +43,15 @@ LAYOUT_KEYS = (
     "ROOT_A_LABEL",
     "ROOT_B_LABEL",
     "DATA_LABEL",
-    "ESP_NAME",
-    "ROOT_A_NAME",
-    "ROOT_B_NAME",
-    "DATA_NAME",
-    "ESP_TYPE",
-    "ROOT_TYPE",
-    "DATA_TYPE",
     "ESP_MIB",
     "DATA_MIB",
     "DTB_NAME",
     "BINHOST_URI",
 )
 
-# GPT partition names this image must not carry. Matched exactly, after
-# case folding. Directory names such as /boot/efi are not partition names.
+# Names an MBR entry must not grow. The table has no name field. Matched
+# exactly, after case folding. Directory names such as /boot/efi are not
+# partition names.
 FORBIDDEN_PARTNAMES = frozenset(
     {
         "abl",
@@ -119,46 +117,6 @@ BLOB_SUFFIXES = (".mbn", ".mdt", ".fw", ".elf")
 CONTENT_NEEDLES = (b"fastboot", b"abl_a", b"abl_b")
 PAYLOAD_NEEDLES = (b"abl_a", b"abl_b", b"fastboot flash")
 
-REQUIRED_GRUB_MODULES = (
-    "part_gpt",
-    "fat",
-    "ext2",
-    "normal",
-    "linux",
-    "fdt",
-    "loadenv",
-    "test",
-    "search",
-    "search_fs_file",
-    "search_fs_uuid",
-    "search_label",
-    "configfile",
-    # smbios reads the type 1 manufacturer. echo prints which DTB path
-    # was chosen. Both have to be present or the virt boot cannot tell
-    # itself from the Pocket 6.
-    "smbios",
-    "echo",
-)
-OPTIONAL_GRUB_MODULES = (
-    "gzio",
-    "efi_gop",
-    "all_video",
-    "gfxterm",
-    "font",
-    "terminal",
-    "cat",
-    "reboot",
-    "halt",
-    "ls",
-    "serial",
-    "sleep",
-    "minicmd",
-    "gettext",
-    "bufio",
-    "datetime",
-)
-
-
 class LayoutError(Exception):
     """The layout file or a header check failed."""
 
@@ -187,10 +145,15 @@ def load_layout(path: Path = LAYOUT_PATH) -> dict[str, str]:
     for key in uuid_keys:
         if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", pins[key]):
             raise LayoutError(f"{path}: {key} is not a lowercase version-4 UUID")
-    for key in ("ESP_TYPE", "ROOT_TYPE", "DATA_TYPE"):
-        if not re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", pins[key]):
-            raise LayoutError(f"{path}: {key} is not a GUID")
-        pins[key] = pins[key].upper()
+    if not re.fullmatch(r"[0-9A-Fa-f]{8}", pins["DISK_ID"]):
+        raise LayoutError(f"{path}: DISK_ID is not eight hex digits")
+    pins["DISK_ID"] = pins["DISK_ID"].upper()
+    if pins["ESP_MBR_TYPE"].lower() != "c":
+        raise LayoutError(f"{path}: ESP_MBR_TYPE is {pins['ESP_MBR_TYPE']}")
+    if pins["LINUX_MBR_TYPE"].lower() != "da":
+        raise LayoutError(f"{path}: LINUX_MBR_TYPE is {pins['LINUX_MBR_TYPE']}")
+    pins["ESP_MBR_TYPE"] = "c"
+    pins["LINUX_MBR_TYPE"] = "da"
     if not re.fullmatch(r"[0-9A-F]{8}", pins["ESP_VOL_ID"]):
         raise LayoutError(f"{path}: ESP_VOL_ID is not eight hex digits")
     for key in ("ESP_MIB", "DATA_MIB"):
@@ -198,70 +161,239 @@ def load_layout(path: Path = LAYOUT_PATH) -> dict[str, str]:
             raise LayoutError(f"{path}: {key} is not a MiB size")
     if pins["DTB_NAME"] != DTB_FILE:
         raise LayoutError(f"{path}: DTB_NAME is {pins['DTB_NAME']}")
-    for key in ("ESP_LABEL", "ROOT_A_LABEL", "ROOT_B_LABEL", "DATA_LABEL", "ESP_NAME", "ROOT_A_NAME", "ROOT_B_NAME", "DATA_NAME"):
+    for key in ("ESP_LABEL", "ROOT_A_LABEL", "ROOT_B_LABEL", "DATA_LABEL"):
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,16}", pins[key]):
             raise LayoutError(f"{path}: {key} is not a short label")
-    if pins["ESP_LABEL"].casefold() != pins["ESP_NAME"].casefold():
-        raise LayoutError("ESP label and partition name differ")
-    own = {pins[key].casefold() for key in ("ESP_NAME", "ROOT_A_NAME", "ROOT_B_NAME", "DATA_NAME")}
-    if len(own) != 4:
-        raise LayoutError("partition names are not unique")
-    banned = own & FORBIDDEN_PARTNAMES
-    if banned:
-        raise LayoutError(f"layout uses a forbidden partition name: {sorted(banned)}")
+    if pins["ESP_LABEL"].casefold() in FORBIDDEN_PARTNAMES:
+        raise LayoutError("ESP label is a forbidden name")
     if not pins["BINHOST_URI"].startswith("https://"):
         raise LayoutError("BINHOST_URI is not https")
     return pins
+
+
+def mbr_partuuid(layout: dict[str, str], number: int) -> str:
+    """Linux PARTUUID for an MBR slot: disk signature, hyphen, partition number."""
+    if number not in {1, 2, 3, 4}:
+        raise LayoutError(f"MBR partition {number}")
+    return f"{layout['DISK_ID'].lower()}-{number:02x}"
 
 
 def mib_to_sectors(mib: int) -> int:
     return mib * 1024 * 1024 // 512
 
 
-def advance_boot(slot: str, counter: str) -> tuple[str, str]:
-    """One GRUB pass over the environment block.
+def slot_cmdline(layout: dict[str, str], slot: str) -> str:
+    """Kernel command line OpenABL passes as the BLS options line.
 
-    A counter of 3 selects the other slot and clears the counter. Otherwise
-    the same slot is booted and the counter steps 0, 1, 2, 3. Anything else
-    is treated as a first counted boot of the current slot, or of slot A
-    when the slot itself is not a or b. Three boots land on counter 3, and
-    the next pass switches slots.
+    There is no initrd. The kernel mounts the slot's ext4 directly.
+    Device model does not add words to this line.
     """
     if slot not in {"a", "b"}:
-        slot = "a"
-    if counter == "3":
-        return ("b" if slot == "a" else "a"), "0"
-    steps = {"0": "1", "1": "2", "2": "3"}
-    return slot, steps.get(counter, "1")
+        raise LayoutError(f"slot is {slot}")
+    number = 2 if slot == "a" else 3
+    return f"root=PARTUUID={mbr_partuuid(layout, number)} rootfstype=ext4 rootwait rp6os.slot={slot}"
 
 
-def grub_commands(text: str) -> str:
-    lines = []
-    for raw in text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        lines.append(stripped)
-    return "\n".join(lines)
+def stock_entries(layout: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    """The two Type #1 entries the image ships.
+
+    Slot A starts with three tries left (`rp6os-a+3.conf`). Slot B has no
+    counter, so it is the last-good entry OpenABL selects once A is bad.
+    """
+    entries = []
+    for slot, filename in (("a", "rp6os-a+3.conf"), ("b", "rp6os-b.conf")):
+        entries.append(
+            {
+                "filename": filename,
+                "title": f"rp6-os slot {slot.upper()}",
+                "sort-key": slot,
+                "version": "1",
+                "linux": f"/slot-{slot}/Image",
+                "options": slot_cmdline(layout, slot),
+                "architecture": "aa64",
+            }
+        )
+    return entries[0], entries[1]
 
 
-def render_grub(layout: dict[str, str], template: Path = GRUB_TEMPLATE) -> str:
-    text = template.read_text(encoding="utf-8")
-    for key in ("ROOT_A_PARTUUID", "ROOT_B_PARTUUID", "DTB_NAME"):
-        text = text.replace(f"@{key}@", layout[key])
-    if "@" in text:
-        raise LayoutError("grub.cfg template left an @ token")
-    commands = grub_commands(text)
-    if re.search(r"(^|\s)dtb=", commands):
-        raise LayoutError("grub.cfg command passes dtb=")
-    if "fastboot" in commands.casefold() or "abl_" in commands.casefold():
-        raise LayoutError("grub.cfg names fastboot or an ABL slot")
-    for needle in ("devicetree ", "load_env ", "save_env ", "linux ", layout["ROOT_A_PARTUUID"], layout["ROOT_B_PARTUUID"]):
-        if needle not in commands and needle not in text:
-            raise LayoutError(f"grub.cfg is missing {needle.strip()}")
-    if "devicetree " not in commands or "linux " not in commands:
-        raise LayoutError("grub.cfg commands are missing linux or devicetree")
+def render_entry(entry: dict[str, str]) -> str:
+    keys = ("title", "sort-key", "version", "linux", "options", "architecture")
+    if set(entry) != {*keys, "filename"}:
+        raise LayoutError(f"BLS keys {sorted(entry)}")
+    if entry["architecture"] != "aa64":
+        raise LayoutError(f"architecture is {entry['architecture']}")
+    if not entry["linux"].startswith("/") or " " in entry["linux"]:
+        raise LayoutError(f"linux path {entry['linux']}")
+    if not entry["options"] or "\n" in entry["options"]:
+        raise LayoutError("options are empty or multiline")
+    if QEMU_CONSOLE in entry["options"]:
+        raise LayoutError("device options include the QEMU console")
+    folded = entry["options"].casefold()
+    if "fastboot" in folded or "abl_" in folded or "dtb=" in folded:
+        raise LayoutError("options name fastboot, an ABL slot, or dtb=")
+    lines = [f"{key} {entry[key]}" for key in keys]
+    text = "\n".join(lines) + "\n"
+    if "devicetree" in text or "\ninitrd " in text or text.startswith("initrd "):
+        raise LayoutError("entry carries devicetree or initrd")
     return text
+
+
+def render_loader_conf() -> str:
+    if LOADER_CONF != f"default {DEFAULT_PATTERN}\n":
+        raise LayoutError("loader.conf and the default pattern disagree")
+    return LOADER_CONF
+
+
+def parse_entry(filename: str, text: str) -> dict[str, str]:
+    """Parse one Type #1 file. The last value wins for each known key."""
+    values: dict[str, str] = {}
+    known = {"title", "sort-key", "version", "linux", "options", "architecture"}
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if " " not in line and "\t" not in line:
+            raise LayoutError(f"{filename}:{lineno}: no value")
+        key, value = re.split(r"[ \t]+", line, maxsplit=1)
+        if key not in known:
+            raise LayoutError(f"{filename}:{lineno}: unsupported key {key}")
+        values[key] = value
+    missing = [key for key in known if key not in values]
+    if missing:
+        raise LayoutError(f"{filename}: missing {', '.join(missing)}")
+    if values["architecture"].casefold() != "aa64":
+        raise LayoutError(f"{filename}: architecture {values['architecture']}")
+    values["filename"] = filename
+    rendered = render_entry(values)
+    if rendered != text:
+        raise LayoutError(f"{filename} does not round-trip")
+    return values
+
+
+def loader_default(text: str) -> str | None:
+    """The last `default` value, which is the only loader.conf key 1.2 reads."""
+    found: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line == "default" or not line.startswith("default"):
+            continue
+        rest = line[len("default") :]
+        if not rest[:1].isspace():
+            continue
+        value = rest.strip()
+        if value:
+            found = value
+    return found
+
+
+def split_counter(filename: str) -> tuple[str, bool, int, int]:
+    """Split `name+LEFT.conf` or `name+LEFT-DONE.conf`.
+
+    The id keeps the suffix. A name without a well-formed counter is not
+    counted, and left and done are then zero.
+    """
+    lower = filename.casefold()
+    if not lower.endswith(".conf"):
+        return filename, False, 0, 0
+    stem = filename[: -len(".conf")]
+    suffix = filename[-len(".conf") :]
+    plus = stem.rfind("+")
+    if plus <= 0:
+        return filename, False, 0, 0
+    base = stem[:plus]
+    counter = stem[plus + 1 :]
+    if "-" in counter:
+        left_text, done_text = counter.split("-", 1)
+        if not left_text.isdigit() or not done_text.isdigit():
+            return filename, False, 0, 0
+        if len(left_text) > 10 or len(done_text) > 10:
+            return filename, False, 0, 0
+        return base + suffix, True, int(left_text), int(done_text)
+    if not counter.isdigit() or len(counter) > 10:
+        return filename, False, 0, 0
+    return base + suffix, True, int(counter), 0
+
+
+def counter_is_bad(counted: bool, left: int) -> bool:
+    return counted and left == 0
+
+
+def bump_counter(left: int, done: int) -> tuple[int, int]:
+    """One try, matching BlsCounterBumped: left drops to zero and stays there."""
+    if left < 0 or done < 0:
+        raise LayoutError(f"counter {left}-{done}")
+    nxt_left = left - 1 if left else 0
+    nxt_done = done + 1 if done < 0x7FFFFFFF else 0x7FFFFFFF
+    return nxt_left, nxt_done
+
+
+def counted_name(entry_id: str, left: int, done: int) -> str:
+    dot = entry_id.rfind(".")
+    if dot < 0:
+        dot = len(entry_id)
+    return f"{entry_id[:dot]}+{left}-{done}{entry_id[dot:]}"
+
+
+def glob_match(pattern: str, name: str) -> bool:
+    """`*` and `?` only, over the whole name. Enough for `rp6os-a*`."""
+    if any(ch in pattern for ch in "[]"):
+        raise LayoutError(f"glob {pattern} uses a character class")
+
+    def walk(pat: str, text: str) -> bool:
+        if not pat:
+            return not text
+        if pat[0] == "*":
+            return walk(pat[1:], text) or (bool(text) and walk(pat, text[1:]))
+        if not text:
+            return False
+        if pat[0] == "?" or pat[0] == text[0]:
+            return walk(pat[1:], text[1:])
+        return False
+
+    return walk(pattern, name)
+
+
+def pick_filename(entries: list[tuple[str, dict[str, str]]], pattern: str | None) -> str:
+    """Filename OpenABL boots first.
+
+    Bad entries (a counter with nothing left) sort last. An entry with a
+    sort-key sorts before one without, then by that key. The default glob
+    matches the id, which is the filename with the counter removed, and it
+    skips bad entries.
+    """
+    if not entries:
+        raise LayoutError("no BLS entries")
+
+    def sort_key(item: tuple[str, dict[str, str]]) -> tuple:
+        filename, fields = item
+        entry_id, counted, left, _done = split_counter(filename)
+        bad = counter_is_bad(counted, left)
+        sort = fields.get("sort-key", "")
+        return (bad, not bool(sort), sort, entry_id)
+
+    ordered = sorted(entries, key=sort_key)
+
+    def good(filename: str) -> bool:
+        _entry_id, counted, left, _done = split_counter(filename)
+        return not counter_is_bad(counted, left)
+
+    if pattern:
+        for filename, _fields in ordered:
+            entry_id, _counted, _left, _done = split_counter(filename)
+            if good(filename) and glob_match(pattern, entry_id):
+                return filename
+    for filename, _fields in ordered:
+        if good(filename):
+            return filename
+    return ordered[0][0]
+
+
+def qemu_append(options: str) -> str:
+    if QEMU_CONSOLE in options.split():
+        raise LayoutError("options already name the QEMU console")
+    return f"{options} {QEMU_CONSOLE}"
 
 
 def elf_machine(blob: bytes) -> int | None:
@@ -288,56 +420,12 @@ def image_ok(blob: bytes) -> bool:
 
 
 def dtb_ok(blob: bytes) -> bool:
-    return len(blob) > 64 and blob[:4] == FDT_MAGIC and PANEL_COMPATIBLE in blob
-
-
-def render_grubenv(values: dict[str, str]) -> bytes:
-    """A 1024-byte GRUB environment block load_env will accept.
-
-    grub-editenv writes the same signature and warning. Key order is
-    fixed so a rewritten block stays comparable. The rest of the block
-    is '#' padding, which is what GRUB leaves unused.
-    """
-    allowed = {"boot_slot", "boot_counter"}
-    if set(values) != allowed:
-        raise LayoutError(f"grubenv keys {sorted(values)}")
-    if values["boot_slot"] not in {"a", "b"}:
-        raise LayoutError(f"boot_slot is {values['boot_slot']}")
-    if values["boot_counter"] not in {"0", "1", "2", "3"}:
-        raise LayoutError(f"boot_counter is {values['boot_counter']}")
-    warning = b"# WARNING: Do not edit this file by tools other than grub-editenv!!!\n"
-    body = (
-        GRUBENV_SIGNATURE
-        + warning
-        + f"boot_slot={values['boot_slot']}\n".encode("ascii")
-        + f"boot_counter={values['boot_counter']}\n".encode("ascii")
+    return (
+        len(blob) > 64
+        and blob[:4] == FDT_MAGIC
+        and PANEL_COMPATIBLE in blob
+        and MODEL_NAME.encode("ascii") in blob
     )
-    if len(body) > GRUBENV_SIZE:
-        raise LayoutError("grubenv body exceeds 1024")
-    return body + b"#" * (GRUBENV_SIZE - len(body))
-
-
-def parse_grubenv(blob: bytes) -> dict[str, str]:
-    if len(blob) != GRUBENV_SIZE:
-        raise LayoutError(f"grubenv is {len(blob)} bytes, want {GRUBENV_SIZE}")
-    if not blob.startswith(GRUBENV_SIGNATURE):
-        raise LayoutError("grubenv signature mismatch")
-    # grub-editenv writes a warning comment after the signature, then
-    # key=value lines, then fills the rest of the 1024 bytes with '#'.
-    body = blob[len(GRUBENV_SIGNATURE) :]
-    values: dict[str, str] = {}
-    for raw in body.split(b"\n"):
-        if not raw:
-            continue
-        if raw.startswith(b"#"):
-            if set(raw) <= {ord(b"#")}:
-                break
-            continue
-        if b"=" not in raw:
-            raise LayoutError("grubenv line has no equals")
-        key, value = raw.split(b"=", 1)
-        values[key.decode("ascii")] = value.decode("ascii")
-    return values
 
 
 def bad_filename(name: str) -> str | None:
@@ -393,32 +481,30 @@ def read_partition_table(image: Path) -> dict:
 
 def assert_partition_table(table: dict, layout: dict[str, str]) -> list[dict]:
     pt = table.get("partitiontable") or {}
-    if pt.get("label") != "gpt":
+    if pt.get("label") != "dos":
         raise LayoutError(f"partition table label is {pt.get('label')!r}")
     if str(pt.get("unit", "sectors")) != "sectors":
         raise LayoutError(f"partition table unit is {pt.get('unit')!r}")
-    if str(pt.get("id", "")).lower() != layout["DISK_UUID"]:
-        raise LayoutError(f"disk GUID is {pt.get('id')!r}")
+    disk_id = str(pt.get("id", "")).lower().removeprefix("0x")
+    if disk_id != layout["DISK_ID"].lower():
+        raise LayoutError(f"MBR disk id is {pt.get('id')!r}")
     parts = list(pt.get("partitions") or [])
     if len(parts) != 4:
-        raise LayoutError(f"GPT has {len(parts)} partitions")
+        raise LayoutError(f"MBR has {len(parts)} partitions")
     spec = (
-        ("ESP", "ESP_NAME", "ESP_PARTUUID", "ESP_TYPE", "ESP_MIB"),
-        ("root A", "ROOT_A_NAME", "ROOT_A_PARTUUID", "ROOT_TYPE", ""),
-        ("root B", "ROOT_B_NAME", "ROOT_B_PARTUUID", "ROOT_TYPE", ""),
-        ("data", "DATA_NAME", "DATA_PARTUUID", "DATA_TYPE", "DATA_MIB"),
+        ("ESP", "ESP_MBR_TYPE", True, "ESP_MIB"),
+        ("root A", "LINUX_MBR_TYPE", False, ""),
+        ("root B", "LINUX_MBR_TYPE", False, ""),
+        ("data", "LINUX_MBR_TYPE", False, "DATA_MIB"),
     )
-    for part, (kind, name_key, uuid_key, type_key, size_key) in zip(parts, spec, strict=True):
+    for part, (kind, type_key, bootable, size_key) in zip(parts, spec, strict=True):
         name = str(part.get("name", ""))
-        if name.casefold() in FORBIDDEN_PARTNAMES:
-            raise LayoutError(f"{kind} partition name {name!r} is forbidden")
-        if name.casefold() != layout[name_key].casefold():
-            raise LayoutError(f"{kind} name is {name!r}")
-        if str(part.get("uuid", "")).lower() != layout[uuid_key]:
-            raise LayoutError(f"{kind} PARTUUID is {part.get('uuid')!r}")
-        got_type = str(part.get("type", "")).upper().strip("{}")
-        if got_type != layout[type_key]:
-            raise LayoutError(f"{kind} type is {got_type!r}")
+        if name:
+            raise LayoutError(f"{kind} has partition name {name!r}")
+        if str(part.get("type", "")).lower() != layout[type_key]:
+            raise LayoutError(f"{kind} type is {part.get('type')!r}")
+        if bool(part.get("bootable")) != bootable:
+            raise LayoutError(f"{kind} bootable is {bool(part.get('bootable'))}")
         start = int(part["start"])
         size = int(part["size"])
         if start % 2048 or size % 2048:

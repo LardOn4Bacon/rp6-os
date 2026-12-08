@@ -1,79 +1,74 @@
 #!/usr/bin/env python3
-"""Assemble the phase 1 GPT SD image.
+"""Assemble the phase 1 MBR SD image.
 
 Inputs are the OpenRC stage-root artifact and the kernel artifact
-(Image, qcs8550-retroidpocket-rp6.dtb, rp6-modules.tar.zst). GRUB
-arm64-efi comes from the Gentoo binhost package sys-boot/grub, installed
-into the stage, and is built from that stage's tree if the package has
-no arm64-efi modules. The EFI binary is produced with that grub-mkimage.
-grub-install is not used: it probes host disks and can call efibootmgr.
+(Image, qcs8550-retroidpocket-rp6.dtb, rp6-modules.tar.zst). OpenABL
+1.2 boots Boot Loader Specification Type #1 entries from the ESP. This
+script does not build GRUB and does not write EFI/BOOT/BOOTAA64.EFI.
+QEMU does not run OpenABL. scripts/qemu_boot.py reads those entries and
+boots the same kernel and command line with -kernel.
 
 Layout, from build/sd-image.env:
 
-- RP6-ESP, FAT, \\EFI\\BOOT\\BOOTAA64.EFI, grub.cfg, grubenv, and a
-  per-slot Image and DTB. One shared kernel file cannot roll back a bad
-  kernel. The updater writes the inactive slot's files and leaves the
-  other slot's Image and DTB alone. Modules live in the slot's root
-  because the kernel loads them after the root is mounted. Both copies
-  are this artifact's kernel. P1-9 is what makes them diverge.
+- RP6-ESP, FAT. loader/loader.conf, loader/entries/rp6os-a+3.conf,
+  loader/entries/rp6os-b.conf, a per-slot Image, and one DTB at
+  dtbs/qcom/qcs8550-retroidpocket-rp6.dtb. The entries have no
+  devicetree key: OpenABL's Device model menu picks that DTB by its
+  model string. One shared kernel file cannot roll back a bad kernel.
+  Modules live in the slot's root. Both copies are this artifact's
+  kernel. P1-9 is what makes them diverge.
 - rp6-root-a and rp6-root-b, ext4, the same OpenRC root and the same
-  modules. Slot B is not empty: the boot counter's other slot has to be
-  a root that can reach userspace. The files that differ are /etc/fstab
-  (its own root PARTUUID) and /etc/rp6-os-slot. An empty filesystem would
-  be a valid partition and a useless rollback target.
+  modules. Slot B is not empty: once slot A's tries are gone, the other
+  slot has to be a root that can reach userspace. The files that differ
+  are /etc/fstab (its own root PARTUUID) and /etc/rp6-os-slot.
+  The PARTUUID is the MBR disk signature plus the partition number.
 - rp6-data, a 256 MiB ext4 placeholder for the Steam library partition
   in PLATFORM.md. Sizing it for a library would dominate the artifact.
   Growing it is a later write on this card.
 
-The boot entry passes the board DTB with GRUB's devicetree command,
-except when SMBIOS type 1 manufacturer is QEMU. See boot/grub.cfg.in.
-The stock Pocket 6 UEFI menu is unverified. This script does not launch
-QEMU. scripts/qemu_boot.py boots the image. Nothing here has been run
-on the Pocket 6.
-
-Outputs stay in $WORK_DIR (default /tmp/rp6-os-sd-image), outside the
-git checkout.
+Nothing here has been run on the Pocket 6. Outputs stay in $WORK_DIR
+(default /tmp/rp6-os-sd-image), outside the git checkout.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
-import platform
-import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sd_layout import (  # noqa: E402
-    AARCH64_MACHINE,
     ARTIFACT_NAME,
     DTB_FILE,
+    DTB_REL,
     LAYOUT_PATH,
+    LOADER_CONF,
+    MODEL_NAME,
     MODULES_TAR,
-    OPTIONAL_GRUB_MODULES,
     PANEL_COMPATIBLE,
-    PE_MACHINE_ARM64,
     RAW_NAME,
     REPO,
-    REQUIRED_GRUB_MODULES,
     LayoutError,
-    advance_boot,
     assert_partition_table,
+    bump_counter,
+    counted_name,
     dtb_ok,
-    elf_machine,
     image_ok,
     load_layout,
+    mbr_partuuid,
     mib_to_sectors,
-    parse_grubenv,
-    pe_machine,
+    parse_entry,
+    pick_filename,
     read_partition_table,
-    render_grub,
+    render_entry,
+    render_loader_conf,
+    split_counter,
+    stock_entries,
 )
 
 
@@ -113,20 +108,8 @@ def work_dir() -> Path:
 def ensure_root() -> None:
     if os.geteuid() == 0:
         return
-    kept = "WORK_DIR,ROOTFS,KERNEL_DIR,RP6_ALLOW_QEMU,RP6_ALLOW_HOST_GRUB,GITHUB_ACTIONS"
+    kept = "WORK_DIR,ROOTFS,KERNEL_DIR"
     os.execvp("sudo", ["sudo", f"--preserve-env={kept}", sys.executable, *sys.argv])
-
-
-def host_arm64() -> bool:
-    return platform.machine() in {"aarch64", "arm64"}
-
-
-def allow_host_grub() -> bool:
-    if os.environ.get("RP6_ALLOW_HOST_GRUB") != "1":
-        return False
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        die("RP6_ALLOW_HOST_GRUB is refused on GitHub Actions")
-    return True
 
 
 def sha256_file(path: Path) -> str:
@@ -217,174 +200,6 @@ def check_kernel_files(kernel: Path) -> tuple[Path, Path, Path]:
         die("DTB contains ROCKNIX's panel compatible")
     return image, dtb, modules
 
-
-class Mounts:
-    def __init__(self) -> None:
-        self.paths: list[Path] = []
-
-    def add(self, source: str, target: Path, options: list[str]) -> None:
-        target.mkdir(parents=True, exist_ok=True)
-        require(["mount", *options, source, str(target)])
-        self.paths.append(target)
-
-    def close(self) -> None:
-        for path in reversed(self.paths):
-            proc = subprocess.run(["umount", str(path)], check=False, text=True, capture_output=True)
-            if proc.returncode != 0:
-                subprocess.run(["umount", "-l", str(path)], check=False)
-        self.paths.clear()
-
-
-def save_resolv(root: Path) -> tuple[str, bytes | str] | None:
-    resolv = root / "etc" / "resolv.conf"
-    if resolv.is_symlink():
-        return ("symlink", os.readlink(resolv))
-    if resolv.is_file():
-        return ("file", resolv.read_bytes())
-    return None
-
-
-def restore_resolv(root: Path, saved: tuple[str, bytes | str] | None) -> None:
-    resolv = root / "etc" / "resolv.conf"
-    if resolv.is_symlink() or resolv.exists():
-        resolv.unlink()
-    if saved is None:
-        return
-    kind, payload = saved
-    if kind == "symlink":
-        resolv.symlink_to(str(payload))
-    else:
-        resolv.write_bytes(payload)  # type: ignore[arg-type]
-
-
-def open_chroot(root: Path, qemu: bool) -> Mounts:
-    mounts = Mounts()
-    mounts.add("proc", root / "proc", ["-t", "proc"])
-    mounts.add("sysfs", root / "sys", ["-t", "sysfs"])
-    mounts.add("/dev", root / "dev", ["--rbind"])
-    if (root / "dev" / "pts").exists():
-        mounts.add("devpts", root / "dev" / "pts", ["-t", "devpts"])
-    resolv = root / "etc" / "resolv.conf"
-    if resolv.is_symlink() or resolv.exists():
-        resolv.unlink()
-    resolv.write_text(Path("/etc/resolv.conf").read_text(encoding="utf-8"), encoding="utf-8")
-    if qemu:
-        src = shutil.which("qemu-aarch64-static")
-        if src is None or not Path("/proc/sys/fs/binfmt_misc/qemu-aarch64").exists():
-            die("RP6_ALLOW_QEMU=1 needs qemu-aarch64-static and a registered binfmt")
-        dest = root / "usr" / "bin" / "qemu-aarch64-static"
-        shutil.copy2(src, dest)
-        dest.chmod(0o755)
-        print("RP6_BUILD_ARCH=qemu-user", flush=True)
-    else:
-        print("RP6_BUILD_ARCH=aarch64", flush=True)
-    return mounts
-
-
-def ensure_binhost(root: Path, uri: str) -> None:
-    portage = root / "etc" / "portage"
-    portage.mkdir(parents=True, exist_ok=True)
-    conf = portage / "binrepos.conf"
-    block = f"[gentoo]\npriority = 9999\nsync-uri = {uri}\n"
-    if conf.is_dir():
-        texts = [path.read_text(encoding="utf-8", errors="replace") for path in conf.glob("*") if path.is_file()]
-        if not any("binpackages" in text for text in texts):
-            (conf / "rp6-os.conf").write_text(block, encoding="utf-8")
-        return
-    if conf.is_file():
-        text = conf.read_text(encoding="utf-8", errors="replace")
-        if "binpackages" not in text:
-            conf.write_text(text.rstrip() + "\n" + block, encoding="utf-8")
-        return
-    conf.mkdir()
-    (conf / "rp6-os.conf").write_text(block, encoding="utf-8")
-
-
-def write_make_conf(root: Path) -> None:
-    jobs = str(os.cpu_count() or 1)
-    block = "\n".join(
-        [
-            "",
-            "# rp6-os SD image. GRUB is the only package this file adds.",
-            'GRUB_PLATFORMS="efi-64"',
-            'FEATURES="${FEATURES} getbinpkg -sandbox -usersandbox -userpriv"',
-            f'MAKEOPTS="-j{jobs}"',
-            "",
-        ]
-    )
-    path = root / "etc" / "portage" / "make.conf"
-    if path.is_symlink():
-        text = path.read_text(encoding="utf-8")
-        path.unlink()
-    else:
-        text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    if "GRUB_PLATFORMS" not in text:
-        text += block
-    path.write_text(text, encoding="utf-8")
-
-
-def stream_chroot(root: Path, script: str) -> int:
-    print("+ chroot " + script, flush=True)
-    proc = subprocess.Popen(
-        ["chroot", str(root), "/bin/bash", "-lc", script],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-    return proc.wait()
-
-
-def emerge_grub(root: Path) -> str:
-    command = (
-        "NOCOLOR=1 emerge --getbinpkg --oneshot --verbose --ask=n "
-        "--autounmask=n sys-boot/grub"
-    )
-    code = stream_with_heartbeat(root, command, "sys-boot/grub")
-    if code != 0:
-        die("emerge --getbinpkg sys-boot/grub failed")
-    if grub_modules_present(root):
-        return "gentoo-binpkg"
-    print("binpkg has no arm64-efi modules; building sys-boot/grub in the stage", flush=True)
-    source = (
-        "NOCOLOR=1 emerge --getbinpkg=n --usepkg=n --oneshot --verbose --ask=n "
-        "--autounmask=n sys-boot/grub"
-    )
-    code = stream_with_heartbeat(root, source, "sys-boot/grub-source")
-    if code != 0 or not grub_modules_present(root):
-        die("stage build of sys-boot/grub did not install arm64-efi modules")
-    return "stage-source"
-
-
-def stream_with_heartbeat(root: Path, script: str, label: str) -> int:
-    start = time.monotonic()
-    stop = threading.Event()
-
-    def beat() -> None:
-        while not stop.wait(60):
-            print(f"RP6_EMERGE_STILL atom={label} seconds={time.monotonic() - start:.0f}", flush=True)
-
-    thread = threading.Thread(target=beat, daemon=True)
-    thread.start()
-    code = stream_chroot(root, script)
-    stop.set()
-    thread.join(timeout=2)
-    print(f"RP6_EMERGE_DONE atom={label} seconds={time.monotonic() - start:.1f} exit={code}", flush=True)
-    return code
-
-
-def grub_module_dir(root: Path) -> Path:
-    return root / "usr" / "lib" / "grub" / "arm64-efi"
-
-
-def grub_modules_present(root: Path) -> bool:
-    directory = grub_module_dir(root)
-    return all((directory / f"{name}.mod").is_file() for name in REQUIRED_GRUB_MODULES)
-
-
 def omit_portage_tree(root: Path) -> int:
     """Drop the ebuild checkout from the card.
 
@@ -437,140 +252,10 @@ def cleanup_build_debris(root: Path) -> None:
             path.unlink()
     (root / "tmp").mkdir(exist_ok=True)
 
-
-def resolve_inside(root: Path, rel: str) -> Path | None:
-    current = root / rel
-    seen: set[Path] = set()
-    while current.is_symlink():
-        if current in seen:
-            return None
-        seen.add(current)
-        target = Path(os.readlink(current))
-        current = (root / target.relative_to("/")) if target.is_absolute() else current.parent / target
-    if not current.is_file():
-        return None
-    try:
-        current.resolve().relative_to(root.resolve())
-    except ValueError:
-        return None
-    return current
-
-
-def require_tool(root: Path, name: str) -> Path:
-    for rel in (f"usr/bin/{name}", f"usr/sbin/{name}", f"bin/{name}", f"sbin/{name}"):
-        found = resolve_inside(root, rel)
-        if found is None:
-            continue
-        blob = found.read_bytes()
-        if elf_machine(blob) != AARCH64_MACHINE:
-            die(f"{rel} is not an aarch64 ELF")
-        if len(blob) < 4096:
-            die(f"{rel} is too small to be {name}")
-        return found
-    die(f"root has no {name}")
-    return Path()
-
-
 def du_bytes(path: Path) -> int:
     proc = require(["du", "-sb", str(path)], capture_output=True)
     return int(proc.stdout.split()[0])
 
-
-def select_modules(directory: Path) -> list[str]:
-    missing = [name for name in REQUIRED_GRUB_MODULES if not (directory / f"{name}.mod").is_file()]
-    if missing:
-        have = sorted(path.name for path in directory.glob("*.mod"))
-        die(f"GRUB modules missing {missing}; directory has {have[:40]}")
-    chosen = list(REQUIRED_GRUB_MODULES)
-    for name in OPTIONAL_GRUB_MODULES:
-        if (directory / f"{name}.mod").is_file():
-            chosen.append(name)
-    return chosen
-
-
-class GrubInvoker:
-    def __init__(self, root: Path, host: bool) -> None:
-        self.root = root
-        self.host = host
-        if host:
-            self.moddir = Path("/usr/lib/grub/arm64-efi")
-            mkimage = shutil.which("grub-mkimage")
-            editenv = shutil.which("grub-editenv")
-            if mkimage is None or editenv is None:
-                die("host grub-mkimage and grub-editenv are required for RP6_ALLOW_HOST_GRUB")
-            self.mkimage = mkimage
-            self.editenv = editenv
-        else:
-            self.moddir = grub_module_dir(root)
-            self.mkimage = "grub-mkimage"
-            self.editenv = "grub-editenv"
-        if not self.moddir.is_dir():
-            die(f"GRUB module dir missing: {self.moddir}")
-
-    def _run(self, args: list[str]) -> subprocess.CompletedProcess[str]:
-        if self.host:
-            return require(args, capture_output=True)
-        script = " ".join(args)
-        proc = require(["chroot", str(self.root), "/bin/bash", "-lc", script], capture_output=True)
-        return proc
-
-    def version(self) -> str:
-        proc = self._run([self.mkimage, "--version"])
-        text = (proc.stdout or proc.stderr or "").strip()
-        return text.splitlines()[0] if text else "unknown"
-
-    def build_efi(self) -> bytes:
-        modules = select_modules(self.moddir)
-        if self.host:
-            out = self.root / "tmp" / "BOOTAA64.EFI"
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out_arg = str(out)
-            mod_arg = str(self.moddir)
-        else:
-            out = self.root / "tmp" / "BOOTAA64.EFI"
-            out_arg = "/tmp/BOOTAA64.EFI"
-            mod_arg = "/usr/lib/grub/arm64-efi"
-        self._run(
-            [
-                self.mkimage,
-                "-O",
-                "arm64-efi",
-                "-o",
-                out_arg,
-                "-p",
-                "/EFI/BOOT",
-                "-d",
-                mod_arg,
-                *modules,
-            ]
-        )
-        if not out.is_file():
-            die("grub-mkimage did not write BOOTAA64.EFI")
-        blob = out.read_bytes()
-        if elf_machine(blob) is not None:
-            die("BOOTAA64.EFI is an ELF, which is the ABL shape, not GRUB's PE image")
-        if pe_machine(blob) != PE_MACHINE_ARM64:
-            die("BOOTAA64.EFI is not a PE image for machine 0xAA64")
-        if b"GRUB" not in blob:
-            die("BOOTAA64.EFI does not contain a GRUB marker")
-        if len(blob) < 64 * 1024:
-            die("BOOTAA64.EFI is unexpectedly small")
-        return blob
-
-    def build_env(self) -> bytes:
-        if self.host:
-            path = self.root / "tmp" / "grubenv"
-            path_arg = str(path)
-        else:
-            path = self.root / "tmp" / "grubenv"
-            path_arg = "/tmp/grubenv"
-        self._run([self.editenv, path_arg, "create"])
-        self._run([self.editenv, path_arg, "set", "boot_slot=a", "boot_counter=0"])
-        blob = path.read_bytes()
-        values = parse_grubenv(blob)
-        if values.get("boot_slot") != "a" or values.get("boot_counter") != "0":
-            die(f"grub-editenv wrote {values}")
-        return blob
 
 
 def _rsync_tail(text: str) -> str:
@@ -614,8 +299,8 @@ def install_ready_service(root: Path) -> None:
     """
     blob = (REPO / "boot" / "rp6-ready.initd").read_bytes()
     text = blob.decode("utf-8")
-    if "RP6OS_READY" not in text or "linux,dummy-virt" not in text:
-        die("boot/rp6-ready.initd is missing the marker or the virt check")
+    if "RP6OS_READY" not in text or "linux,dummy-virt" not in text or "RP6OS_BLESSED" not in text:
+        die("boot/rp6-ready.initd is missing the marker, the virt check, or the bless line")
     if text.find("poweroff") < text.find("RP6OS_READY"):
         die("ready marker is printed after poweroff")
     init_dir = root / "etc" / "init.d"
@@ -634,8 +319,8 @@ def install_ready_service(root: Path) -> None:
 def fstab_text(root_partuuid: str, layout: dict[str, str]) -> str:
     rows = [
         f"PARTUUID={root_partuuid}  /  ext4  defaults  0  1",
-        f"PARTUUID={layout['ESP_PARTUUID']}  /boot/efi  vfat  defaults,umask=0077,nofail  0  2",
-        f"PARTUUID={layout['DATA_PARTUUID']}  /var/lib/rp6/data  ext4  defaults,nofail  0  2",
+        f"PARTUUID={mbr_partuuid(layout, 1)}  /boot/efi  vfat  defaults,umask=0077,nofail  0  2",
+        f"PARTUUID={mbr_partuuid(layout, 4)}  /var/lib/rp6/data  ext4  defaults,nofail  0  2",
         "",
     ]
     return "\n".join(rows)
@@ -704,35 +389,12 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
     (root / "boot" / "efi").mkdir(parents=True, exist_ok=True)
     (root / "var" / "lib" / "rp6" / "data").mkdir(parents=True, exist_ok=True)
 
-    host_grub = allow_host_grub()
-    qemu = False
-    grub_origin = "host-grub-refused-on-ci" if host_grub else ""
     xattrs = ""
-    if host_grub:
-        print("RP6_ALLOW_HOST_GRUB=1", flush=True)
-        grub_origin = "host-mkimage"
-    else:
-        if not host_arm64():
-            if os.environ.get("RP6_ALLOW_QEMU") != "1":
-                die("SD image GRUB install needs a native aarch64 host (or RP6_ALLOW_QEMU=1)")
-            qemu = True
-        saved = save_resolv(root)
-        mounts = open_chroot(root, qemu)
-        try:
-            ensure_binhost(root, layout["BINHOST_URI"])
-            write_make_conf(root)
-            grub_origin = emerge_grub(root)
-        finally:
-            mounts.close()
-            restore_resolv(root, saved)
     cleanup_build_debris(root)
     portage_omitted = omit_portage_tree(root)
     print(f"omitted portage tree bytes={portage_omitted}", flush=True)
-    require_tool(root, "grub-editenv")
-    require_tool(root, "grub-mkimage")
-    packages = sorted(path.name for path in (root / "var" / "db" / "pkg" / "sys-boot").glob("grub-*"))
-    if not host_grub and not packages:
-        die("vdb has no sys-boot/grub after emerge")
+    if (root / "usr" / "sbin" / "grub-mkimage").exists() or (root / "usr" / "bin" / "grub-mkimage").exists():
+        die("stage root still contains grub-mkimage")
 
     used = du_bytes(root)
     # 15% plus 128 MiB. The previous 30% plus 384 MiB, with the ebuild
@@ -744,23 +406,24 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
     esp_sectors = mib_to_sectors(int(layout["ESP_MIB"]))
     data_sectors = mib_to_sectors(int(layout["DATA_MIB"]))
     specs = [
-        (esp_sectors, layout["ESP_TYPE"], layout["ESP_PARTUUID"], layout["ESP_NAME"]),
-        (root_sectors, layout["ROOT_TYPE"], layout["ROOT_A_PARTUUID"], layout["ROOT_A_NAME"]),
-        (root_sectors, layout["ROOT_TYPE"], layout["ROOT_B_PARTUUID"], layout["ROOT_B_NAME"]),
-        (data_sectors, layout["DATA_TYPE"], layout["DATA_PARTUUID"], layout["DATA_NAME"]),
+        (esp_sectors, layout["ESP_MBR_TYPE"], True),
+        (root_sectors, layout["LINUX_MBR_TYPE"], False),
+        (root_sectors, layout["LINUX_MBR_TYPE"], False),
+        (data_sectors, layout["LINUX_MBR_TYPE"], False),
     ]
     cursor = 2048
     lines = [
-        "label: gpt",
-        f"label-id: {layout['DISK_UUID']}",
+        "label: dos",
+        f"label-id: 0x{layout['DISK_ID'].lower()}",
         "unit: sectors",
         "sector-size: 512",
         "",
     ]
-    for size, type_guid, partuuid, name in specs:
-        lines.append(
-            f"start={cursor}, size={size}, type={type_guid}, uuid={partuuid}, name={name}"
-        )
+    for size, type_code, bootable in specs:
+        line = f"start={cursor}, size={size}, type={type_code}"
+        if bootable:
+            line += ", bootable"
+        lines.append(line)
         cursor += size
     disk_sectors = cursor + 4096
     image = out / RAW_NAME
@@ -836,8 +499,8 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         print("copy root slot B", flush=True)
         rsync_root(root, slot_b)
         for dest, partuuid, slot in (
-            (slot_a, layout["ROOT_A_PARTUUID"], "a"),
-            (slot_b, layout["ROOT_B_PARTUUID"], "b"),
+            (slot_a, mbr_partuuid(layout, 2), "a"),
+            (slot_b, mbr_partuuid(layout, 3), "b"),
         ):
             fstab = dest / "etc" / "fstab"
             fstab.write_text(fstab_text(partuuid, layout), encoding="utf-8")
@@ -848,31 +511,35 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         for dest in (slot_a, slot_b):
             if free_bytes(dest) < 64 * 1024 * 1024:
                 die(f"{dest.name} has under 64 MiB free after the copy")
-        invoker = GrubInvoker(root, host_grub)
-        grub_version = invoker.version()
-        efi_blob = invoker.build_efi()
-        env_blob = invoker.build_env()
-        boot = esp / "EFI" / "BOOT"
-        boot.mkdir(parents=True)
-        (boot / "BOOTAA64.EFI").write_bytes(efi_blob)
-        (boot / "grub.cfg").write_text(render_grub(layout), encoding="utf-8")
-        (boot / "grubenv").write_bytes(env_blob)
+        entry_a, entry_b = stock_entries(layout)
+        entry_text = {
+            entry_a["filename"]: render_entry(entry_a),
+            entry_b["filename"]: render_entry(entry_b),
+        }
+        loader_text = render_loader_conf()
+        (esp / "loader").mkdir()
+        (esp / "loader" / "loader.conf").write_text(loader_text, encoding="utf-8")
+        entries_dir = esp / "loader" / "entries"
+        entries_dir.mkdir()
+        for name, body in entry_text.items():
+            (entries_dir / name).write_text(body, encoding="utf-8")
         for slot in ("slot-a", "slot-b"):
             slot_dir = esp / slot
             slot_dir.mkdir()
             shutil.copyfile(image_path, slot_dir / "Image")
-            shutil.copyfile(dtb_path, slot_dir / layout["DTB_NAME"])
-        module_source = Path("/usr/lib/grub/arm64-efi") if host_grub else grub_module_dir(root)
-        shutil.copytree(module_source, boot / "arm64-efi", symlinks=False)
-        read_back = (boot / "grubenv").read_bytes()
-        if read_back != env_blob:
-            die("ESP grubenv readback differs from grub-editenv output")
-        if (boot / "grub.cfg").read_text(encoding="utf-8") != render_grub(layout):
-            die("ESP grub.cfg readback differs from the rendered template")
-        if (boot / "BOOTAA64.EFI").read_bytes() != efi_blob:
-            die("ESP BOOTAA64.EFI readback differs")
-        if PANEL_COMPATIBLE not in (esp / "slot-a" / layout["DTB_NAME"]).read_bytes():
-            die("ESP DTB readback lost the panel compatible")
+        dtb_dest = esp.joinpath(*DTB_REL)
+        dtb_dest.parent.mkdir(parents=True)
+        shutil.copyfile(dtb_path, dtb_dest)
+        if (esp / "loader" / "loader.conf").read_text(encoding="utf-8") != loader_text:
+            die("ESP loader.conf readback differs")
+        for name, body in entry_text.items():
+            if (entries_dir / name).read_text(encoding="utf-8") != body:
+                die(f"ESP {name} readback differs")
+        if (esp / "EFI").exists():
+            die("ESP has an EFI directory; OpenABL would also try BOOTAA64.EFI")
+        dtb_back = dtb_dest.read_bytes()
+        if PANEL_COMPATIBLE not in dtb_back or MODEL_NAME.encode("ascii") not in dtb_back:
+            die("ESP DTB readback lost the panel compatible or the model name")
         if free_bytes(esp) < 8 * 1024 * 1024:
             die("ESP has under 8 MiB free")
         names = {path.name for path in data.iterdir()}
@@ -921,7 +588,6 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
     zst_bytes = zst.stat().st_size
     zst_sha = sha256_file(zst)
     (out / f"{ARTIFACT_NAME}.sha256").write_text(f"{zst_sha}  {ARTIFACT_NAME}\n", encoding="utf-8")
-    grub_pkg = packages[0] if packages else "not-in-vdb"
     rows = [
         ("artifact", ARTIFACT_NAME),
         ("artifact_bytes", str(zst_bytes)),
@@ -929,7 +595,10 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         ("image_file", RAW_NAME),
         ("image_bytes", str(raw_bytes)),
         ("image_sha256", raw_sha),
-        ("disk_uuid", layout["DISK_UUID"]),
+        ("partition_table", "dos"),
+        ("disk_id", layout["DISK_ID"].lower()),
+        ("esp_mbr_type", layout["ESP_MBR_TYPE"]),
+        ("linux_mbr_type", layout["LINUX_MBR_TYPE"]),
         ("esp_mib", layout["ESP_MIB"]),
         ("root_mib", str(root_mib)),
         ("data_mib", layout["DATA_MIB"]),
@@ -941,19 +610,20 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         ("dtb_sha256_input", sha256_file(dtb_path)),
         ("modules_sha256_input", sha256_file(modules_path)),
         ("rootfs_sha256_input", sha256_file(rootfs)),
-        ("grub_origin", grub_origin),
-        ("grub_package", grub_pkg),
-        ("grub_version", grub_version),
-        ("grub_signature", "stage-binrepos-conf"),
+        ("bootloader", "openabl-1.2-bls"),
+        ("bls_default", "rp6os-a*"),
+        ("bls_slot_a", entry_a["filename"]),
+        ("bls_slot_b", entry_b["filename"]),
+        ("bls_initrd", "absent"),
+        ("bls_devicetree", "absent-device-model-selects"),
+        ("dtb_esp", "/".join(DTB_REL)),
+        ("dtb_model", MODEL_NAME),
         ("xattrs", xattrs or "n/a"),
         ("kernel_placement", "per-slot-on-esp"),
         ("slot_b", "same-rootfs-and-modules"),
         ("data_partition", "placeholder-256MiB"),
-        ("dtb_method", "board-devicetree-unless-smbios-qemu"),
-        ("kernel_cmdline_dtb", "absent"),
-        ("qemu_console", "ttyAMA0"),
+        ("qemu_console", "ttyAMA0-not-in-bls"),
         ("ready_service", "rp6-ready"),
-        ("stock_uefi_menu", "unverified"),
         ("qemu", "qemu-boot-job"),
         ("device_test", "not-run"),
         ("stage_run", inputs.get("STAGE_RUN", "")),
@@ -963,6 +633,15 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
     (out / "sd-image-manifest.txt").write_text(text, encoding="utf-8")
     print("RP6_SD_IMAGE_BEGIN", flush=True)
     print(text, end="", flush=True)
+    print("RP6_BLS_LOADER_CONF_BEGIN", flush=True)
+    print(loader_text, end="", flush=True)
+    print("RP6_BLS_LOADER_CONF_END", flush=True)
+    print("RP6_BLS_A_BEGIN", flush=True)
+    print(entry_text[entry_a["filename"]], end="", flush=True)
+    print("RP6_BLS_A_END", flush=True)
+    print("RP6_BLS_B_BEGIN", flush=True)
+    print(entry_text[entry_b["filename"]], end="", flush=True)
+    print("RP6_BLS_B_END", flush=True)
     print("RP6_SD_IMAGE_END", flush=True)
     print(
         "QEMU boot is scripts/qemu_boot.py in the qemu-boot job. "
@@ -982,78 +661,64 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
 
 def self_test() -> None:
     layout = load_layout(LAYOUT_PATH)
-    cfg = render_grub(layout)
-    state = ("a", "0")
-    booted: list[tuple[str, str]] = []
-    for _ in range(4):
-        state = advance_boot(*state)
-        booted.append(state)
-    if booted != [("a", "1"), ("a", "2"), ("a", "3"), ("b", "0")]:
-        die(f"counter transitions {booted}")
-    if advance_boot("b", "3") != ("a", "0"):
-        die("slot b did not roll back to a")
-    if advance_boot("nope", "9") != ("a", "1"):
-        die("garbage counter was accepted as a rollback")
-    for snippet in (
-        'if [ "$boot_counter" = "3" ]; then',
-        'elif [ "$boot_counter" = "0" ]; then',
-        "set boot_counter=1",
-        "set boot_counter=2",
-        "set boot_counter=3",
-        "devicetree $slot_dtb",
-        "linux $slot_linux root=PARTUUID=$slot_uuid rootfstype=ext4 rootwait",
-        "/slot-a/Image",
-        "/slot-b/" + layout["DTB_NAME"],
-        "smbios --type 1 --get-string 4 --set machine_vendor",
-        'if [ "$machine_vendor" = "QEMU" ]; then',
-        "set rp6_dtb=board",
-        "console=ttyAMA0",
-        'echo "RP6_GRUB vendor=$machine_vendor path=$rp6_dtb slot=$boot_slot"',
-    ):
-        if snippet not in cfg:
-            die(f"rendered grub.cfg is missing {snippet}")
-    branches = cfg.split('if [ "$rp6_dtb" = "firmware" ]; then', 1)[-1]
-    virt_branch, device_branch = branches.split("else", 1)
-    if "devicetree" in virt_branch or "console=ttyAMA0" not in virt_branch:
-        die("virt branch does not keep the firmware DTB and the PL011 console")
-    if "devicetree $slot_dtb" not in device_branch or "console=" in device_branch.split("devicetree", 1)[0]:
-        die("device branch does not load the board DTB with an unset console")
-    commands = "\n".join(line.strip() for line in cfg.splitlines() if line.strip() and not line.strip().startswith("#"))
-    if re.search(r"(^|\s)dtb=", commands) or "fastboot" in commands.casefold():
-        die("rendered grub.cfg commands carry dtb= or fastboot")
-    env = bytearray(b"#" * 1024)
-    sig = b"# GRUB Environment Block\n"
-    warning = b"# WARNING: Do not edit this file by tools other than grub-editenv!!!\n"
-    rest = sig + warning + b"boot_slot=a\nboot_counter=0\n"
-    env[: len(rest)] = rest
-    parsed = parse_grubenv(bytes(env))
-    if parsed != {"boot_slot": "a", "boot_counter": "0"}:
-        die(f"grubenv parse {parsed}")
-    pe = bytearray(256)
-    pe[:2] = b"MZ"
-    pe[0x3C:0x40] = (0x80).to_bytes(4, "little")
-    pe[0x80:0x84] = b"PE\0\0"
-    pe[0x84:0x86] = PE_MACHINE_ARM64.to_bytes(2, "little")
-    if pe_machine(bytes(pe)) != PE_MACHINE_ARM64:
-        die("PE parser missed arm64")
-    elf = bytearray(64)
-    elf[:4] = b"\x7fELF"
-    elf[4] = 2
-    elf[5] = 1
-    elf[18:20] = AARCH64_MACHINE.to_bytes(2, "little")
-    if elf_machine(bytes(elf)) != AARCH64_MACHINE:
-        die("ELF parser missed aarch64")
+    entry_a, entry_b = stock_entries(layout)
+    text_a = render_entry(entry_a)
+    text_b = render_entry(entry_b)
+    if parse_entry(entry_a["filename"], text_a)["linux"] != "/slot-a/Image":
+        die("slot A entry did not round-trip")
+    if "devicetree" in text_a or "initrd" in text_a or "console=" in text_a:
+        die("slot A entry carries a devicetree, initrd, or console")
+    if mbr_partuuid(layout, 2) not in text_a or mbr_partuuid(layout, 3) not in text_b:
+        die("entries lost their root PARTUUID")
+    esp_sectors = mib_to_sectors(int(layout["ESP_MIB"]))
+    root_sectors = mib_to_sectors(256)
+    data_sectors = mib_to_sectors(int(layout["DATA_MIB"]))
+    cursor = 2048
+    parts = []
+    for index, size in enumerate((esp_sectors, root_sectors, root_sectors, data_sectors)):
+        part = {"start": cursor, "size": size, "type": "c" if index == 0 else "da"}
+        if index == 0:
+            part["bootable"] = True
+        parts.append(part)
+        cursor += size
+    assert_partition_table(
+        {"partitiontable": {"label": "dos", "id": "0x6f0e2c4a", "unit": "sectors", "partitions": parts}},
+        layout,
+    )
+    if render_loader_conf() != LOADER_CONF:
+        die("loader.conf drifted")
+    name = entry_a["filename"]
+    entry_id, counted, left, done = split_counter(name)
+    if entry_id != "rp6os-a.conf" or not counted or (left, done) != (3, 0):
+        die(f"slot A counter parsed as {entry_id} {counted} {left} {done}")
+    seen = []
+    for _ in range(3):
+        left, done = bump_counter(left, done)
+        name = counted_name(entry_id, left, done)
+        seen.append(name)
+    if seen != ["rp6os-a+2-1.conf", "rp6os-a+1-2.conf", "rp6os-a+0-3.conf"]:
+        die(f"counter renames {seen}")
+    fields_a = dict(entry_a)
+    fields_b = dict(entry_b)
+    fresh = [(entry_a["filename"], fields_a), (entry_b["filename"], fields_b)]
+    if pick_filename(fresh, "rp6os-a*") != "rp6os-a+3.conf":
+        die("fresh image did not pick slot A")
+    exhausted = [("rp6os-a+0-3.conf", fields_a), (entry_b["filename"], fields_b)]
+    if pick_filename(exhausted, "rp6os-a*") != "rp6os-b.conf":
+        die("exhausted slot A did not fall back to slot B")
+    if split_counter("rp6os-b.conf")[1]:
+        die("slot B was treated as counted")
     if image_ok(b"ARM\x64" + b"\0" * 100):
         die("short Image was accepted")
     blob = bytearray(8 * 1024 * 1024)
     blob[0x38:0x3C] = b"ARM\x64"
     if not image_ok(bytes(blob)):
         die("Image magic was rejected")
-    dtb = b"\xd0\x0d\xfe\xed" + b"\0" * 80 + PANEL_COMPATIBLE
+    dtb = b"\xd0\x0d\xfe\xed" + b"\0" * 80 + PANEL_COMPATIBLE + MODEL_NAME.encode("ascii")
     if not dtb_ok(dtb):
         die("DTB check rejected a synthetic FDT")
     ready = (REPO / "boot" / "rp6-ready.initd").read_text(encoding="utf-8")
-    if "RP6OS_READY" not in ready or "linux,dummy-virt" not in ready:
+    if "RP6OS_READY" not in ready or "linux,dummy-virt" not in ready or "RP6OS_BLESSED" not in ready:
         die("ready service drifted")
     if ready.find("poweroff") < ready.find("RP6OS_READY"):
         die("ready service powers off before the marker")

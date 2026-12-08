@@ -8,7 +8,9 @@ Do not commit GPU, DSP, Wi-Fi, Bluetooth, speaker-tuning, or bootloader binaries
 
 ## Credits
 
-rp6-os depends on work it did not do. Names, licenses, and links are collected in [PLATFORM.md](PLATFORM.md) under "Prior work". In short: mainline Linux and Mesa, ROCKNIX, Armada, OpenABL, Retroid's published 7.3 kernel branch, FEX-Emu, and Valve's Steam Play stack. Those projects keep their own licenses. Nothing here relicenses them.
+rp6-os depends on work it did not do. Names, licenses, and links are collected in [PLATFORM.md](PLATFORM.md) under "Prior work". In short: mainline Linux and Mesa, ROCKNIX, Armada (GPL-2.0-or-later), OpenABL (GPL-3.0-or-later, Open Handheld Collective), Retroid's published 7.3 kernel branch, FEX-Emu, and Valve's Steam Play stack. Those projects keep their own licenses. Nothing here relicenses them.
+
+The SD card follows OpenABL 1.2's Boot Loader Specification scan and Armada's ESP layout (`loader/entries`, `dtbs/qcom`). No OpenABL or Armada source file is copied into this repository. The Python that writes the entries is original.
 
 A public document named Spades Port `PORTING.md` was not found while writing PLATFORM.md. If that write-up shows up, add it here before any of its device-tree or boot text is reused.
 
