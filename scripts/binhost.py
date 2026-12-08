@@ -336,6 +336,9 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 # The profile leaves X off. gamescope 3.17.1 requires
                 # wlroots:0.20[libinput,X]. These flags match a Gentoo arm64 binpkg.
                 "gui-libs/wlroots X libinput drm session lcms vulkan x11-backend",
+                # xwayland requires these. The profile leaves X off.
+                "media-libs/libglvnd X",
+                "media-libs/libepoxy X",
                 "sys-auth/pambase elogind -systemd",
                 "sys-auth/elogind -systemd",
                 "",
@@ -397,7 +400,11 @@ def emerge_one(root: Path, atom: str, log: Path) -> float:
     thread.start()
     code = stream_chroot(
         root,
-        "NOCOLOR=1 emerge --buildpkg --oneshot --verbose --ask=n --autounmask=n " + atom,
+        # wlroots' arm64 binpkg is built against libdisplay-info 0.3.
+        # gamescope 3.17.1 requires libdisplay-info >= 0.4, so wlroots is
+        # compiled from the ebuild and linked to 0.4 instead.
+        "NOCOLOR=1 emerge --buildpkg --oneshot --verbose --ask=n --autounmask=n "
+        "--usepkg-exclude gui-libs/wlroots " + atom,
         log,
     )
     stop.set()
