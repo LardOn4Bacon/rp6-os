@@ -259,13 +259,32 @@ def cpvs_to_republish(
     return chosen
 
 
+def gpkg_build_id(name: str, pf: str) -> int | None:
+    """Build id of a gpkg filename for this exact PF, or None.
+
+    ``mesa-26.2.7-1.gpkg.tar`` is build 1 of mesa-26.2.7. It is not a
+    package of mesa-26.2, and ``libpng-1.6.59-r1-1`` is not libpng-1.6.59.
+    """
+    suffix = ".gpkg.tar"
+    if not name.endswith(suffix) or name.endswith(".partial"):
+        return None
+    stem = name[: -len(suffix)]
+    if stem == pf:
+        return -1
+    prefix = pf + "-"
+    build_id = stem[len(prefix) :]
+    if stem.startswith(prefix) and build_id.isdigit():
+        return int(build_id)
+    return None
+
+
 def already_packaged(root: Path, cpv: str) -> bool:
     cat, pf = cpv.split("/", 1)
     base = root / "var/cache/binpkgs" / cat
     if not base.is_dir():
         return False
     for path in base.rglob("*"):
-        if path.is_file() and pf in path.name and ".gpkg.tar" in path.name:
+        if path.is_file() and gpkg_build_id(path.name, pf) is not None:
             return True
     return False
 
@@ -314,40 +333,28 @@ def runtime_cpvs(root: Path, wanted: list[str]) -> set[str]:
 
 
 def cached_gentoo_gpkg(root: Path, cpv: str) -> Path | None:
-    """The gpkg Portage downloaded for this CPV, highest build id.
-
-    A name is ``PF-<build id>.gpkg.tar``. The build id is only digits, so
-    ``xkeyboard-config-2.48-3`` matches 2.48 and not ``2.48-r1``.
-    """
+    """The gpkg Portage downloaded for this CPV, highest build id."""
     cat, pf = cpv.split("/", 1)
     base = root / "var/cache/binhost/gentoo" / cat
     if not base.is_dir():
         return None
-    suffix = ".gpkg.tar"
     found: list[tuple[int, Path]] = []
-    for path in base.rglob("*" + suffix):
-        name = path.name
-        if not name.endswith(suffix) or name.endswith(".partial"):
-            continue
-        stem = name[: -len(suffix)]
-        if stem == pf:
-            found.append((-1, path))
-            continue
-        prefix = pf + "-"
-        build_id = stem[len(prefix) :]
-        if stem.startswith(prefix) and build_id.isdigit():
-            found.append((int(build_id), path))
+    for path in base.rglob("*.gpkg.tar"):
+        build_id = gpkg_build_id(path.name, pf)
+        if build_id is not None:
+            found.append((build_id, path))
     if not found:
         return None
     return max(found)[1]
 
 
 def reuse_gentoo_gpkg(root: Path, cpv: str) -> bool:
-    """Copy Gentoo's gpkg into PKGDIR instead of repacking the install tree.
+    """Copy Gentoo's downloaded gpkg into PKGDIR.
 
-    quickpkg records the files after pkg_preinst. xkeyboard-config's
-    preinst renames xkb.workaround and dies if that directory is already
-    gone, so a quickpkg of it cannot be installed again.
+    The file in ``/var/cache/binhost/gentoo`` is the package Gentoo
+    built, including preinst inputs such as xkeyboard-config's
+    ``xkb.workaround``. Repacking the installed tree with quickpkg drops
+    those inputs and the next ``emerge -G`` dies in preinst.
     """
     src = cached_gentoo_gpkg(root, cpv)
     if src is None:
@@ -362,25 +369,28 @@ def reuse_gentoo_gpkg(root: Path, cpv: str) -> bool:
 
 
 def republish(root: Path, needed: set[str], before: dict[str, str]) -> None:
-    """Copy runtime packages this job installed or rebuilt into PKGDIR.
+    """Publish runtime packages that are not already a real gpkg.
 
-    FEATURES=buildpkg records packages this job compiles. A dependency
-    installed with getbinpkg is not in PKGDIR, and the install job has no
-    other binhost. The downloaded gpkg is copied when Portage still has
-    it. quickpkg is the fallback, including a stage package whose COUNTER
-    changed. Build tools such as clang are not in the runtime set, so
-    they are not packed.
+    Packages this job compiles are written by ``FEATURES=buildpkg`` at
+    build time and are left alone. Packages installed from Gentoo's
+    binhost are published by copying that downloaded gpkg. quickpkg is
+    not used: it repacks the installed tree, which is what made
+    pciutils, pambase, the acct-group permissions, and xkeyboard-config
+    fail on ``emerge -G``.
     """
     after = vdb_counters(root)
     packaged = {cpv for cpv in needed if already_packaged(root, cpv)}
+    reused: list[str] = []
     for cpv in cpvs_to_republish(needed, before, after, packaged):
-        if reuse_gentoo_gpkg(root, cpv):
-            print(f"RP6_REUSE_GPKG {cpv}", flush=True)
-            continue
-        print(f"RP6_QUICKPKG {cpv}", flush=True)
-        proc = chroot(root, "quickpkg --include-config=y =" + cpv, capture_output=True)
-        if proc.returncode != 0:
-            die(f"quickpkg failed for {cpv}\n{proc.stdout}\n{proc.stderr}")
+        if not reuse_gentoo_gpkg(root, cpv):
+            die(
+                f"{cpv} has no Gentoo gpkg in /var/cache/binhost/gentoo and "
+                "FEATURES=buildpkg did not write one. Refusing to quickpkg."
+            )
+        print(f"RP6_REUSE_GPKG {cpv}", flush=True)
+        reused.append(cpv)
+    print("RP6_QUICKPKG_NONE", flush=True)
+    print(f"RP6_REUSE_GPKG_COUNT={len(reused)}", flush=True)
 
 
 def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None:
@@ -1000,6 +1010,14 @@ def self_test() -> None:
         copied = root / "var/cache/binpkgs/x11-misc/xkeyboard-config/xkeyboard-config-2.48-3.gpkg.tar"
         assert copied.read_bytes() == b"gpkg"
         assert not reuse_gentoo_gpkg(root, "x11-misc/xkeyboard-config-9")
+        assert gpkg_build_id("mesa-26.2.7-1.gpkg.tar", "mesa-26.2.7") == 1
+        assert gpkg_build_id("mesa-26.2.7-1.gpkg.tar", "mesa-26.2") is None
+        assert gpkg_build_id("libpng-1.6.59-r1-1.gpkg.tar", "libpng-1.6.59") is None
+        built = root / "var/cache/binpkgs/media-libs/mesa"
+        built.mkdir(parents=True)
+        (built / "mesa-26.2.7-1.gpkg.tar").write_bytes(b"built")
+        assert already_packaged(root, "media-libs/mesa-26.2.7")
+        assert not already_packaged(root, "media-libs/mesa-26.2")
     sample = "CPV: app-editors/nano-9.3\nUSE: ncurses nls\n\nCPV: media-libs/mesa-26.2.7\nUSE: vulkan\n"
     assert use_for(sample, "app-editors/nano-9.3") == "ncurses nls"
     assert use_for(sample, "missing") == ""
