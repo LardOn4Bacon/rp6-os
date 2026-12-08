@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from functools import partial
@@ -630,11 +631,33 @@ def build() -> None:
             rows.append((f"cpv_{cpv}", use))
         text = "".join(f"{key}={value}\n" for key, value in rows)
         (out / "manifest.txt").write_text(text, encoding="utf-8")
+        make_world_readable(out)
+        make_world_readable(rootfs)
         print("RP6_BINHOST_BUILD_BEGIN", flush=True)
         print(text, end="", flush=True)
         print("RP6_BINHOST_BUILD_END", flush=True)
     finally:
         mounts.close()
+
+
+def make_world_readable(path: Path) -> None:
+    """Let the CI runner read files this root build just wrote.
+
+    upload-artifact runs as the runner user. quickpkg leaves category
+    directories such as acct-group mode 0700, and scandir fails on the
+    first one.
+    """
+    if path.is_symlink() or not path.exists():
+        return
+    mode = path.stat().st_mode
+    if path.is_dir():
+        os.chmod(path, mode | 0o755)
+        for child in path.iterdir():
+            make_world_readable(child)
+        return
+    if path.is_file():
+        extra = 0o555 if mode & 0o111 else 0o444
+        os.chmod(path, mode | extra)
 
 
 def cpv_of(atom: str) -> str:
@@ -899,6 +922,17 @@ def self_test() -> None:
         "sys-apps/pciutils-3.15.0",
         "sys-auth/pambase-20251104-r1",
     ]
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = Path(tmp)
+        locked = tree / "acct-group"
+        locked.mkdir()
+        os.chmod(locked, 0o700)
+        blob = locked / "messagebus.gpkg.tar"
+        blob.write_bytes(b"pkg")
+        os.chmod(blob, 0o600)
+        make_world_readable(tree)
+        assert os.stat(locked).st_mode & 0o005 == 0o005
+        assert os.stat(blob).st_mode & 0o004 == 0o004
     sample = "CPV: app-editors/nano-9.3\nUSE: ncurses nls\n\nCPV: media-libs/mesa-26.2.7\nUSE: vulkan\n"
     assert use_for(sample, "app-editors/nano-9.3") == "ncurses nls"
     assert use_for(sample, "missing") == ""
