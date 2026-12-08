@@ -313,18 +313,70 @@ def runtime_cpvs(root: Path, wanted: list[str]) -> set[str]:
     return found
 
 
+def cached_gentoo_gpkg(root: Path, cpv: str) -> Path | None:
+    """The gpkg Portage downloaded for this CPV, highest build id.
+
+    A name is ``PF-<build id>.gpkg.tar``. The build id is only digits, so
+    ``xkeyboard-config-2.48-3`` matches 2.48 and not ``2.48-r1``.
+    """
+    cat, pf = cpv.split("/", 1)
+    base = root / "var/cache/binhost/gentoo" / cat
+    if not base.is_dir():
+        return None
+    suffix = ".gpkg.tar"
+    found: list[tuple[int, Path]] = []
+    for path in base.rglob("*" + suffix):
+        name = path.name
+        if not name.endswith(suffix) or name.endswith(".partial"):
+            continue
+        stem = name[: -len(suffix)]
+        if stem == pf:
+            found.append((-1, path))
+            continue
+        prefix = pf + "-"
+        build_id = stem[len(prefix) :]
+        if stem.startswith(prefix) and build_id.isdigit():
+            found.append((int(build_id), path))
+    if not found:
+        return None
+    return max(found)[1]
+
+
+def reuse_gentoo_gpkg(root: Path, cpv: str) -> bool:
+    """Copy Gentoo's gpkg into PKGDIR instead of repacking the install tree.
+
+    quickpkg records the files after pkg_preinst. xkeyboard-config's
+    preinst renames xkb.workaround and dies if that directory is already
+    gone, so a quickpkg of it cannot be installed again.
+    """
+    src = cached_gentoo_gpkg(root, cpv)
+    if src is None:
+        return False
+    rel = src.relative_to(root / "var/cache/binhost/gentoo")
+    dest = root / "var/cache/binpkgs" / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+    os.chmod(dest, 0o644)
+    os.chmod(dest.parent, dest.parent.stat().st_mode | 0o755)
+    return True
+
+
 def republish(root: Path, needed: set[str], before: dict[str, str]) -> None:
     """Copy runtime packages this job installed or rebuilt into PKGDIR.
 
     FEATURES=buildpkg records packages this job compiles. A dependency
     installed with getbinpkg is not in PKGDIR, and the install job has no
-    other binhost. quickpkg republishes those, including a stage package
-    whose COUNTER changed. Build tools such as clang are not in the
-    runtime set, so they are not packed.
+    other binhost. The downloaded gpkg is copied when Portage still has
+    it. quickpkg is the fallback, including a stage package whose COUNTER
+    changed. Build tools such as clang are not in the runtime set, so
+    they are not packed.
     """
     after = vdb_counters(root)
     packaged = {cpv for cpv in needed if already_packaged(root, cpv)}
     for cpv in cpvs_to_republish(needed, before, after, packaged):
+        if reuse_gentoo_gpkg(root, cpv):
+            print(f"RP6_REUSE_GPKG {cpv}", flush=True)
+            continue
         print(f"RP6_QUICKPKG {cpv}", flush=True)
         proc = chroot(root, "quickpkg --include-config=y =" + cpv, capture_output=True)
         if proc.returncode != 0:
@@ -933,6 +985,21 @@ def self_test() -> None:
         make_world_readable(tree)
         assert os.stat(locked).st_mode & 0o005 == 0o005
         assert os.stat(blob).st_mode & 0o004 == 0o004
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cache = root / "var/cache/binhost/gentoo/x11-misc/xkeyboard-config"
+        cache.mkdir(parents=True)
+        (cache / "xkeyboard-config-2.48-1.gpkg.tar").write_bytes(b"old")
+        (cache / "xkeyboard-config-2.48-3.gpkg.tar").write_bytes(b"gpkg")
+        (cache / "xkeyboard-config-2.48-r1-4.gpkg.tar").write_bytes(b"rev")
+        chosen = cached_gentoo_gpkg(root, "x11-misc/xkeyboard-config-2.48")
+        assert chosen is not None and chosen.name == "xkeyboard-config-2.48-3.gpkg.tar"
+        revised = cached_gentoo_gpkg(root, "x11-misc/xkeyboard-config-2.48-r1")
+        assert revised is not None and revised.name == "xkeyboard-config-2.48-r1-4.gpkg.tar"
+        assert reuse_gentoo_gpkg(root, "x11-misc/xkeyboard-config-2.48")
+        copied = root / "var/cache/binpkgs/x11-misc/xkeyboard-config/xkeyboard-config-2.48-3.gpkg.tar"
+        assert copied.read_bytes() == b"gpkg"
+        assert not reuse_gentoo_gpkg(root, "x11-misc/xkeyboard-config-9")
     sample = "CPV: app-editors/nano-9.3\nUSE: ncurses nls\n\nCPV: media-libs/mesa-26.2.7\nUSE: vulkan\n"
     assert use_for(sample, "app-editors/nano-9.3") == "ncurses nls"
     assert use_for(sample, "missing") == ""
