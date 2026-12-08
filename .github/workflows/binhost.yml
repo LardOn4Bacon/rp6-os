@@ -113,10 +113,10 @@ jobs:
         run: |
           # qemu-system-gui recommends a GStreamer stack this boot does
           # not use. A mirror can 404 those packages between apt update
-          # and the fetch. Headless qemu-system-aarch64 is enough.
+          # and the fetch. virtio still needs ipxe-qemu's efi-virtio.rom.
           ok=0
           for attempt in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm zstd e2fsprogs rsync; then
+            if sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm ipxe-qemu zstd e2fsprogs rsync; then
               ok=1
               break
             fi
