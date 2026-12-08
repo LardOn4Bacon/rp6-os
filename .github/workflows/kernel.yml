@@ -3,7 +3,9 @@ name: kernel
 on:
   pull_request:
   push:
-    branches: [main]
+    # cursor/** matches docs.yml. A push to that branch is what starts
+    # this job. Opening the pull request from an actions token does not.
+    branches: [main, "cursor/**"]
 
 permissions:
   contents: read
@@ -26,7 +28,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential bc bison flex libssl-dev libelf-dev \
-            dwarves zstd curl patch kmod
+            dwarves zstd curl patch kmod device-tree-compiler
 
       - name: Build Image, modules, and the Pocket 6 DTB
         env:

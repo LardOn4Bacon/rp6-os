@@ -290,6 +290,48 @@ def rsync_root(src: Path, dest: Path) -> str:
     return "no-xattrs"
 
 
+GAMEPAD_MAP_REL = "usr/share/rp6-os/gamecontrollerdb.txt"
+GAMEPAD_MAP_ENV = "SDL_GAMECONTROLLERCONFIG_FILE=/usr/share/rp6-os/gamecontrollerdb.txt"
+
+
+def install_gamepad_map(root: Path) -> None:
+    """SDL2 mapping for the UART gamepad. SDL3 builds the same one itself.
+
+    No udev rule. The driver's BTN_GAMEPAD bits are enough for udev's
+    input_id to set ID_INPUT_JOYSTICK. The file is what SDL2 reads,
+    through pam_env (/etc/environment) and a login shell (profile.d).
+    """
+    blob = (REPO / "boot" / "gamecontrollerdb.txt").read_bytes()
+    text = blob.decode("utf-8")
+    if "03000000202000000130000001000000,RetroidPocket Gamepad," not in text:
+        die("boot/gamecontrollerdb.txt is missing the RetroidPocket GUID")
+    if "platform:Linux," not in text:
+        die("boot/gamecontrollerdb.txt is missing the Linux platform tag")
+    if b"fastboot" in blob or b"abl_a" in blob or b"abl_b" in blob:
+        die("gamecontrollerdb.txt trips the image content scan")
+    dest = root / GAMEPAD_MAP_REL
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(blob)
+    dest.chmod(0o644)
+    env = root / "etc" / "environment"
+    current = env.read_text(encoding="utf-8") if env.is_file() else ""
+    if GAMEPAD_MAP_ENV not in current:
+        if current and not current.endswith("\n"):
+            current += "\n"
+        env.write_text(current + GAMEPAD_MAP_ENV + "\n", encoding="utf-8")
+    profile = root / "etc" / "profile.d"
+    profile.mkdir(parents=True, exist_ok=True)
+    script = profile / "rp6-gamepad.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        "# SDL2 needs this file. SDL3's Linux backend maps the same evdev codes\n"
+        "# without it. The UART gamepad has no udev rule of its own.\n"
+        f"export {GAMEPAD_MAP_ENV}\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o644)
+
+
 def install_ready_service(root: Path) -> None:
     """OpenRC default-runlevel service that prints RP6OS_READY.
 
@@ -494,6 +536,7 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         from session_install import install as install_session
 
         install_session(root)
+        install_gamepad_map(root)
         print("copy root slot A", flush=True)
         xattrs = rsync_root(root, slot_a)
         print("copy root slot B", flush=True)
@@ -624,6 +667,8 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         ("data_partition", "placeholder-256MiB"),
         ("qemu_console", "ttyAMA0-not-in-bls"),
         ("ready_service", "rp6-ready"),
+        ("gamepad_map", GAMEPAD_MAP_REL),
+        ("gamepad_udev_rule", "none"),
         ("qemu", "qemu-boot-job"),
         ("device_test", "not-run"),
         ("stage_run", inputs.get("STAGE_RUN", "")),
@@ -724,11 +769,18 @@ def self_test() -> None:
         die("ready service powers off before the marker")
     if "fastboot" in ready.casefold():
         die("ready service names fastboot")
+    mapping = (REPO / "boot" / "gamecontrollerdb.txt").read_text(encoding="utf-8")
+    if "03000000202000000130000001000000,RetroidPocket Gamepad," not in mapping:
+        die("gamecontroller map drifted")
+    if "paddle" in mapping.split("platform:Linux,", 1)[0].split("\n")[-1]:
+        die("gamecontroller map put the rear paddles on the UART device")
     workflow = (REPO / ".github" / "workflows" / "sd-image.yml").read_text(encoding="utf-8")
     if "fastboot" in workflow.casefold():
         die("sd-image workflow names fastboot")
     if "qemu-boot:" not in workflow or "scripts/qemu_boot.py" not in workflow:
         die("sd-image workflow does not boot the image")
+    if 'branches: [main, "cursor/**"]' not in workflow:
+        die("sd-image workflow does not run on cursor branches")
     session = (REPO / "boot" / "rp6-session-user").read_text(encoding="utf-8")
     if "gamescope -e -- steam -gamepadui" not in session or "--backend headless" not in session:
         die("session command drifted")
