@@ -1,0 +1,67 @@
+name: sd-image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+# Native arm64 so the stage's grub-mkimage runs without qemu-user.
+# The stage root and the kernel come from their own workflows; this job
+# downloads those artifacts. It does not boot the image. QEMU is P1-7.
+jobs:
+  sd-image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Relative links and blob guard
+        run: python3 scripts/check_repo.py
+
+      - name: Image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd dosfstools e2fsprogs rsync fdisk
+
+      - name: Download stage root and kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORK_DIR: ${{ runner.temp }}/rp6-os-sd-image
+        run: python3 scripts/fetch_image_inputs.py
+
+      - name: Assemble GPT SD image
+        env:
+          WORK_DIR: ${{ runner.temp }}/rp6-os-sd-image
+        run: python3 scripts/build_sd_image.py
+
+      - name: Mount and check the image
+        env:
+          WORK_DIR: ${{ runner.temp }}/rp6-os-sd-image
+        run: python3 scripts/check_sd_image.py "${WORK_DIR}/out/rp6-os-sd.img"
+
+      - name: Artifact proof
+        env:
+          WORK_DIR: ${{ runner.temp }}/rp6-os-sd-image
+        run: |
+          rm -f "${WORK_DIR}/out/rp6-os-sd.img"
+          echo "RP6_PARTITION_TABLE_BEGIN"
+          cat "${WORK_DIR}/out/partition-table.txt"
+          echo "RP6_PARTITION_TABLE_END"
+          cat "${WORK_DIR}/out/sd-image-manifest.txt"
+          ls -l "${WORK_DIR}/out"
+
+      - name: Upload SD image
+        uses: actions/upload-artifact@v4
+        with:
+          name: sd-image-gpt
+          path: |
+            ${{ runner.temp }}/rp6-os-sd-image/out/rp6-os-sd.img.zst
+            ${{ runner.temp }}/rp6-os-sd-image/out/rp6-os-sd.img.zst.sha256
+            ${{ runner.temp }}/rp6-os-sd-image/out/partition-table.txt
+            ${{ runner.temp }}/rp6-os-sd-image/out/sd-image-manifest.txt
+          if-no-files-found: error
+          compression-level: 0

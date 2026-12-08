@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""Mount a phase 1 SD image and check the layout.
+
+The image may be the raw .img or the .img.zst artifact. The check is
+read-only. It does not boot QEMU and it does not talk to a device.
+
+What is checked:
+
+- GPT label, disk GUID, four packed partitions, the pinned names,
+  PARTUUIDs, type GUIDs, and the pinned ESP and data sizes.
+- Partition names are not Android internal-storage names.
+- ESP has \\EFI\\BOOT\\BOOTAA64.EFI (PE machine 0xAA64, not ELF, GRUB
+  marker), grub.cfg, a 1024-byte grubenv, per-slot Image and DTB.
+- grub.cfg is the rendered boot/grub.cfg.in. It uses devicetree and
+  does not pass dtb=.
+- Both roots contain the OpenRC stage: aarch64 /usr/bin/init (sysvinit),
+  aarch64 /usr/bin/openrc, inittab mentioning openrc, no systemd pid 1,
+  a -rp6os modules tree, and grub-editenv. Slot B matches slot A except
+  fstab's root PARTUUID and /etc/rp6-os-slot.
+- File names across the image have no firmware suffix and no ABL or
+  fastboot name. The ESP, /etc, and /boot are scanned for the words
+  fastboot, abl_a, and abl_b. OpenRC's fsck script, the root remount
+  script, and udev's hwdb are scanned for abl_a and abl_b only: those
+  files mention OpenRC's /fastboot fsck flag or USB product strings.
+  Module trees are scanned for abl_a, abl_b, and "fastboot flash".
+  The Gentoo repository snapshot under var/db/repos is name-scanned
+  and not content-scanned. It is the P1-2 source tree.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from sd_layout import (  # noqa: E402
+    AARCH64_MACHINE,
+    CONTENT_NEEDLES,
+    LAYOUT_PATH,
+    PAYLOAD_NEEDLES,
+    PANEL_COMPATIBLE,
+    PE_MACHINE_ARM64,
+    LayoutError,
+    assert_partition_table,
+    bad_filename,
+    content_hit,
+    dtb_ok,
+    elf_machine,
+    image_ok,
+    load_layout,
+    parse_grubenv,
+    pe_machine,
+    read_partition_table,
+    render_grub,
+)
+
+
+class Fail(Exception):
+    """The image did not match the layout."""
+
+
+def die(message: str) -> None:
+    raise Fail(message)
+
+
+def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+    print("+ " + " ".join(cmd), flush=True)
+    return subprocess.run(cmd, check=False, text=True, **kwargs)
+
+
+def ensure_root() -> None:
+    if os.geteuid() == 0:
+        return
+    kept = "WORK_DIR"
+    os.execvp("sudo", ["sudo", f"--preserve-env={kept}", sys.executable, *sys.argv])
+
+
+def sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def blkid_tag(device: str, tag: str) -> str:
+    proc = run(["blkid", "-s", tag, "-o", "value", device], capture_output=True)
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def wait_partitions(device: str, count: int) -> list[str]:
+    name = Path(device).name
+    for _ in range(50):
+        found = sorted(Path("/dev").glob(name + "p*"), key=lambda path: int(path.name.split("p")[-1]))
+        if len(found) >= count:
+            return [str(path) for path in found[:count]]
+        time.sleep(0.1)
+    subprocess.run(["partx", "-u", device], check=False)
+    found = sorted(Path("/dev").glob(name + "p*"), key=lambda path: int(path.name.split("p")[-1]))
+    if len(found) < count:
+        die(f"{device} exposed {len(found)} partitions, want {count}")
+    return [str(path) for path in found[:count]]
+
+
+def find_ci(root: Path, parts: list[str]) -> Path:
+    current = root
+    for part in parts:
+        if not current.is_dir():
+            die(f"{current} is not a directory while looking for {part}")
+        match = None
+        for child in current.iterdir():
+            if child.name.casefold() == part.casefold():
+                match = child
+                break
+        if match is None:
+            die(f"missing {part} under {current}")
+        current = match
+    return current
+
+
+def resolve_inside(root: Path, rel: str) -> Path | None:
+    current = root / rel
+    seen: set[Path] = set()
+    while current.is_symlink():
+        if current in seen:
+            return None
+        seen.add(current)
+        target = Path(os.readlink(current))
+        current = (root / target.relative_to("/")) if target.is_absolute() else current.parent / target
+    if not current.is_file():
+        return None
+    try:
+        current.resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    return current
+
+
+def require_elf(root: Path, rel: str) -> Path:
+    found = resolve_inside(root, rel)
+    if found is None:
+        die(f"{rel} is missing")
+    blob = found.read_bytes()
+    if elf_machine(blob) != AARCH64_MACHINE:
+        die(f"{rel} is not an aarch64 ELF")
+    if len(blob) < 4096:
+        die(f"{rel} is too small")
+    return found
+
+
+def root_partuuid(fstab: str) -> str:
+    for raw in fstab.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == "/":
+            spec = fields[0]
+            if not spec.startswith("PARTUUID="):
+                die(f"root fstab spec is {spec}")
+            return spec.split("=", 1)[1].lower()
+    die("fstab has no / entry")
+    return ""
+
+
+def scan_file(path: Path, needles: tuple[bytes, ...]) -> bytes | None:
+    overlap = b""
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                return content_hit(overlap, needles)
+            hit = content_hit(overlap + chunk, needles)
+            if hit:
+                return hit
+            overlap = chunk[-32:]
+
+
+def scan_tree(root: Path, needle_for) -> tuple[int, list[str]]:
+    errors: list[str] = []
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        if rel_dir == ".":
+            rel_dir = ""
+        for name in list(dirnames) + list(filenames):
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            count += 1
+            bad = bad_filename(rel)
+            if bad:
+                errors.append(f"name {rel} ({bad})")
+        for name in filenames:
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            path = Path(dirpath) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            needles = needle_for(rel)
+            if not needles:
+                continue
+            try:
+                hit = scan_file(path, needles)
+            except OSError as exc:
+                errors.append(f"read {rel}: {exc}")
+                continue
+            if hit is not None:
+                errors.append(f"content {rel} contains {hit.decode('ascii')}")
+    return count, errors
+
+
+# OpenRC's fsck service skips checking when a file named /fastboot exists,
+# and the root service deletes that file. hwdb.bin lists USB product
+# strings such as "Android Fastboot device". Neither is a fastboot command.
+FASTBOOT_WORD_EXEMPT = (
+    "etc/init.d/fsck",
+    "etc/init.d/root",
+    "etc/udev/hwdb.bin",
+)
+
+
+def root_needles(rel: str) -> tuple[bytes, ...] | None:
+    if rel == "usr/lib/modules" or rel.startswith("usr/lib/modules/"):
+        return PAYLOAD_NEEDLES
+    if rel in FASTBOOT_WORD_EXEMPT:
+        return PAYLOAD_NEEDLES
+    if rel == "etc" or rel.startswith("etc/") or rel == "boot" or rel.startswith("boot/"):
+        return CONTENT_NEEDLES
+    return None
+
+
+def esp_needles(rel: str) -> tuple[bytes, ...]:
+    del rel
+    return CONTENT_NEEDLES
+
+
+def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: str) -> str:
+    pin = (slot / "etc" / "rp6-os-stage-pin").read_text(encoding="utf-8")
+    if "init=openrc\n" not in pin:
+        die(f"{slot_name} stage pin is not OpenRC")
+    inittab = (slot / "etc" / "inittab").read_text(encoding="utf-8", errors="replace")
+    if "openrc" not in inittab:
+        die(f"{slot_name} inittab does not hand off to openrc")
+    systemd = slot / "usr" / "lib" / "systemd" / "systemd"
+    if systemd.is_symlink() or systemd.exists():
+        die(f"{slot_name} has usr/lib/systemd/systemd")
+    require_elf(slot, "usr/bin/init")
+    openrc = require_elf(slot, "usr/bin/openrc")
+    editenv = None
+    for rel in ("usr/bin/grub-editenv", "usr/sbin/grub-editenv"):
+        if resolve_inside(slot, rel) is not None:
+            editenv = require_elf(slot, rel)
+            break
+    if editenv is None:
+        die(f"{slot_name} has no grub-editenv")
+    mkimage = None
+    for rel in ("usr/bin/grub-mkimage", "usr/sbin/grub-mkimage"):
+        if resolve_inside(slot, rel) is not None:
+            mkimage = require_elf(slot, rel)
+            break
+    if mkimage is None:
+        die(f"{slot_name} has no grub-mkimage")
+    marker = (slot / "etc" / "rp6-os-slot").read_text(encoding="utf-8")
+    if marker != slot_name + "\n":
+        die(f"{slot_name} marker is {marker!r}")
+    fstab = (slot / "etc" / "fstab").read_text(encoding="utf-8")
+    if root_partuuid(fstab) != root_uuid:
+        die(f"{slot_name} fstab root is not {root_uuid}")
+    if layout["ESP_PARTUUID"] not in fstab or layout["DATA_PARTUUID"] not in fstab:
+        die(f"{slot_name} fstab does not mount the ESP and the data partition")
+    for needle in CONTENT_NEEDLES:
+        if needle.decode("ascii") in fstab.casefold():
+            die(f"{slot_name} fstab contains {needle.decode('ascii')}")
+    modroot = slot / "usr" / "lib" / "modules"
+    if not modroot.is_dir():
+        die(f"{slot_name} has no usr/lib/modules")
+    releases = [path for path in modroot.iterdir() if path.is_dir()]
+    matched = [path for path in releases if path.name.endswith("-rp6os") and (path / "modules.dep").is_file()]
+    if len(matched) != 1:
+        die(f"{slot_name} module releases are {[path.name for path in releases]}")
+    return sha256_file(openrc)
+
+
+def check_image(image: Path, layout: dict[str, str]) -> None:
+    for tool in ("sfdisk", "losetup", "blkid", "mount"):
+        if shutil.which(tool) is None:
+            die(f"{tool} is not installed")
+    try:
+        parts = assert_partition_table(read_partition_table(image), layout)
+    except LayoutError as exc:
+        raw = run(["sfdisk", "--json", str(image)], capture_output=True)
+        die(f"{exc}\n{raw.stdout}")
+    listing = run(["sfdisk", "-l", str(image)], capture_output=True)
+    print(listing.stdout, end="", flush=True)
+    print(
+        "partitions "
+        + " ".join(f"{part.get('name')}={part.get('uuid')}" for part in parts),
+        flush=True,
+    )
+    loop = run(
+        ["losetup", "--find", "--show", "--partscan", "--read-only", str(image)],
+        capture_output=True,
+    )
+    if loop.returncode != 0 or not loop.stdout.strip():
+        die(f"losetup failed\n{loop.stderr}")
+    device = loop.stdout.strip()
+    mounts: list[Path] = []
+    scratch = Path(tempfile.mkdtemp(prefix="rp6-sd-check-"))
+    try:
+        nodes = wait_partitions(device, 4)
+        esp = scratch / "esp"
+        slot_a = scratch / "root-a"
+        slot_b = scratch / "root-b"
+        data = scratch / "data"
+        for path, node, fstype in (
+            (esp, nodes[0], "vfat"),
+            (slot_a, nodes[1], "ext4"),
+            (slot_b, nodes[2], "ext4"),
+            (data, nodes[3], "ext4"),
+        ):
+            path.mkdir()
+            proc = run(["mount", "-o", "ro", "-t", fstype, node, str(path)])
+            if proc.returncode != 0:
+                die(f"mount {node} failed")
+            mounts.append(path)
+        vol = layout["ESP_VOL_ID"]
+        fat_uuid = blkid_tag(nodes[0], "UUID").upper()
+        if fat_uuid != f"{vol[:4]}-{vol[4:]}":
+            die(f"ESP volume id is {fat_uuid}")
+        if blkid_tag(nodes[0], "LABEL") != layout["ESP_LABEL"]:
+            die(f"ESP label is {blkid_tag(nodes[0], 'LABEL')!r}")
+        esp_part = blkid_tag(nodes[0], "PARTUUID").lower()
+        if esp_part and esp_part != layout["ESP_PARTUUID"]:
+            die(f"ESP PARTUUID is {esp_part}")
+        for node, label, fs_uuid in (
+            (nodes[1], layout["ROOT_A_LABEL"], layout["ROOT_A_FS_UUID"]),
+            (nodes[2], layout["ROOT_B_LABEL"], layout["ROOT_B_FS_UUID"]),
+            (nodes[3], layout["DATA_LABEL"], layout["DATA_FS_UUID"]),
+        ):
+            if blkid_tag(node, "LABEL") != label:
+                die(f"{node} label is {blkid_tag(node, 'LABEL')!r}")
+            if blkid_tag(node, "UUID").lower() != fs_uuid:
+                die(f"{node} filesystem UUID is {blkid_tag(node, 'UUID')!r}")
+            partuuid = blkid_tag(node, "PARTUUID").lower()
+            if partuuid and partuuid not in {layout["ROOT_A_PARTUUID"], layout["ROOT_B_PARTUUID"], layout["DATA_PARTUUID"]}:
+                die(f"{node} PARTUUID is {partuuid}")
+        boot = find_ci(esp, ["EFI", "BOOT"])
+        efi = find_ci(boot, ["BOOTAA64.EFI"])
+        if not efi.is_file():
+            die("ESP has no EFI/BOOT/BOOTAA64.EFI")
+        efi_blob = efi.read_bytes()
+        if elf_machine(efi_blob) is not None:
+            die("BOOTAA64.EFI is an ELF")
+        if pe_machine(efi_blob) != PE_MACHINE_ARM64:
+            die("BOOTAA64.EFI is not PE machine 0xAA64")
+        if b"GRUB" not in efi_blob or len(efi_blob) < 64 * 1024:
+            die("BOOTAA64.EFI does not look like a GRUB arm64 image")
+        cfg = find_ci(boot, ["grub.cfg"]).read_text(encoding="utf-8")
+        if cfg != render_grub(layout):
+            die("grub.cfg does not match boot/grub.cfg.in")
+        env = parse_grubenv(find_ci(boot, ["grubenv"]).read_bytes())
+        if env.get("boot_slot") != "a" or env.get("boot_counter") != "0":
+            die(f"grubenv is {env}")
+        if set(env) != {"boot_slot", "boot_counter"}:
+            die(f"grubenv has extra keys {sorted(env)}")
+        for slot in ("slot-a", "slot-b"):
+            slot_dir = find_ci(esp, [slot])
+            image_file = find_ci(slot_dir, ["Image"])
+            dtb_file = find_ci(slot_dir, [layout["DTB_NAME"]])
+            if not image_ok(image_file.read_bytes()):
+                die(f"{slot} Image failed the arm64 check")
+            dtb_blob = dtb_file.read_bytes()
+            if not dtb_ok(dtb_blob):
+                die(f"{slot} DTB failed the FDT check")
+            if PANEL_COMPATIBLE not in dtb_blob:
+                die(f"{slot} DTB lost the panel compatible")
+        if sha256_file(find_ci(esp, ["slot-a", "Image"])) != sha256_file(find_ci(esp, ["slot-b", "Image"])):
+            die("slot kernel Images differ")
+        if sha256_file(find_ci(esp, ["slot-a", layout["DTB_NAME"]])) != sha256_file(
+            find_ci(esp, ["slot-b", layout["DTB_NAME"]])
+        ):
+            die("slot DTBs differ")
+        moddir = find_ci(boot, ["arm64-efi"])
+        find_ci(moddir, ["fdt.mod"])
+        find_ci(moddir, ["linux.mod"])
+        openrc_a = check_root(slot_a, layout, layout["ROOT_A_PARTUUID"], "a")
+        openrc_b = check_root(slot_b, layout, layout["ROOT_B_PARTUUID"], "b")
+        if openrc_a != openrc_b:
+            die("slot copies of usr/bin/openrc differ")
+        release_a = [path.name for path in (slot_a / "usr/lib/modules").iterdir() if path.name.endswith("-rp6os")]
+        release_b = [path.name for path in (slot_b / "usr/lib/modules").iterdir() if path.name.endswith("-rp6os")]
+        if release_a != release_b or len(release_a) != 1:
+            die(f"module releases {release_a} and {release_b}")
+        fstab_a = (slot_a / "etc" / "fstab").read_text(encoding="utf-8")
+        fstab_b = (slot_b / "etc" / "fstab").read_text(encoding="utf-8")
+        if fstab_a == fstab_b:
+            die("slot fstab files are identical")
+        if layout["ROOT_B_PARTUUID"] in fstab_a or layout["ROOT_A_PARTUUID"] in fstab_b:
+            die("a slot fstab names the other slot's root")
+        data_names = {path.name for path in data.iterdir()}
+        if data_names - {"lost+found"}:
+            die(f"data partition is not empty: {sorted(data_names)}")
+        total = 0
+        problems: list[str] = []
+        for tree, choose in (
+            (esp, esp_needles),
+            (slot_a, root_needles),
+            (slot_b, root_needles),
+            (data, esp_needles),
+        ):
+            count, errors = scan_tree(tree, choose)
+            total += count
+            problems.extend(errors)
+        print(
+            "scanned_names="
+            + str(total)
+            + " text_needles="
+            + ",".join(n.decode("ascii") for n in CONTENT_NEEDLES)
+            + " module_needles="
+            + ",".join(n.decode("ascii") for n in PAYLOAD_NEEDLES),
+            flush=True,
+        )
+        if problems:
+            preview = "\n".join(problems[:40])
+            die(f"scan found {len(problems)} problems\n{preview}")
+    finally:
+        for mount in reversed(mounts):
+            subprocess.run(["umount", str(mount)], check=False)
+        subprocess.run(["losetup", "-d", device], check=False)
+        shutil.rmtree(scratch, ignore_errors=True)
+    print(r"ESP \EFI\BOOT\BOOTAA64.EFI", flush=True)
+    print("RP6_SD_IMAGE_CHECK=pass", flush=True)
+    print("QEMU boot is P1-7. This check does not boot the image. Untested on device.", flush=True)
+
+
+def materialize(image: Path) -> tuple[Path, Path | None]:
+    if not image.is_file():
+        die(f"{image} is not a file")
+    if image.name.endswith(".zst"):
+        if shutil.which("zstd") is None:
+            die("zstd is not installed")
+        scratch = Path(tempfile.mkdtemp(prefix="rp6-sd-zst-"))
+        raw = scratch / "rp6-os-sd.img"
+        proc = run(["zstd", "-d", "-q", "-f", "-o", str(raw), str(image)])
+        if proc.returncode != 0:
+            shutil.rmtree(scratch, ignore_errors=True)
+            die("zstd decompress failed")
+        return raw, scratch
+    return image, None
+
+
+def self_test() -> None:
+    layout = load_layout(LAYOUT_PATH)
+    cfg = render_grub(layout)
+    commands = "\n".join(line.strip() for line in cfg.splitlines() if line.strip() and not line.strip().startswith("#"))
+    if "devicetree $slot_dtb" not in commands or re.search(r"(^|\s)dtb=", commands):
+        die("template check drifted")
+    if bad_filename("lib/firmware/abl_a.mbn") is None:
+        die("filename scan missed an ABL name")
+    if bad_filename("usr/bin/openrc") is not None:
+        die("filename scan flagged openrc")
+    if content_hit(b"prefix fastboot suffix") != b"fastboot":
+        die("content scan missed fastboot")
+    if content_hit(b"TA_CMD_BNXT_FASTBOOT invoke") is not None:
+        die("content scan flagged BNXT_FASTBOOT")
+    print("self-test ok", flush=True)
+
+
+def main() -> int:
+    try:
+        self_test()
+        args = [arg for arg in sys.argv[1:] if arg != "--self-test"]
+        if "--self-test" in sys.argv[1:] and not args:
+            return 0
+        if len(args) != 1:
+            die("usage: check_sd_image.py IMAGE")
+        ensure_root()
+        layout = load_layout()
+        raw, scratch = materialize(Path(args[0]).resolve())
+        try:
+            check_image(raw, layout)
+        finally:
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
+    except (Fail, LayoutError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

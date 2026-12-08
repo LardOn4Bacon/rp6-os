@@ -1,0 +1,71 @@
+# rp6-os removable GRUB config. The EFI binary is \EFI\BOOT\BOOTAA64.EFI
+# and this file is \EFI\BOOT\grub.cfg. The prefix embedded in the binary
+# is /EFI/BOOT.
+#
+# DTB handoff is the devicetree command, issued after linux and before
+# boot. GRUB 2.14's fdt module (grub-core/loader/efi/fdt.c) stores that
+# blob. The arm64 linux loader's finalize_params_linux then calls
+# grub_fdt_install, which InstallConfigurationTable's the EFI
+# device-tree GUID, and only then StartImage's the kernel EFI stub.
+# Linux v7.4-rc6 Documentation/admin-guide/efi-stub.rst says that
+# configuration table is the normal path. The stub's dtb= parameter
+# overrides the table, drops firmware runtime data, and is documented
+# as a debug tool and a last resort. It also wants an absolute EFI path
+# with backslashes, like initrd=. This file does not put dtb= on the
+# kernel command line. CONFIG_EFI_ARMSTUB_DTB_LOADER is enabled in the
+# kernel, so that last resort is compiled in. It is unused here.
+#
+# Whether the stock Pocket 6 Volume Down menu chainloads this ESP is
+# unverified. This file does not name an internal-storage partition.
+#
+# boot_counter counts boots of boot_slot. At 3 the next boot selects
+# the other slot and clears the counter. GRUB script has no arithmetic,
+# so the transitions are written out. The Gamescope-session clear is a
+# later ticket. The environment block is \EFI\BOOT\grubenv.
+
+search --no-floppy --file --set=root /EFI/BOOT/BOOTAA64.EFI
+set prefix=($root)/EFI/BOOT
+
+if [ -f /EFI/BOOT/grubenv ]; then
+  load_env -f /EFI/BOOT/grubenv
+fi
+
+if [ "$boot_slot" = "b" ]; then
+  set boot_slot=b
+elif [ "$boot_slot" = "a" ]; then
+  set boot_slot=a
+else
+  set boot_slot=a
+fi
+
+if [ "$boot_counter" = "3" ]; then
+  if [ "$boot_slot" = "a" ]; then
+    set boot_slot=b
+  else
+    set boot_slot=a
+  fi
+  set boot_counter=0
+elif [ "$boot_counter" = "0" ]; then
+  set boot_counter=1
+elif [ "$boot_counter" = "1" ]; then
+  set boot_counter=2
+elif [ "$boot_counter" = "2" ]; then
+  set boot_counter=3
+else
+  set boot_counter=1
+fi
+save_env -f /EFI/BOOT/grubenv boot_slot boot_counter
+
+if [ "$boot_slot" = "b" ]; then
+  set slot_linux=/slot-b/Image
+  set slot_dtb=/slot-b/@DTB_NAME@
+  set slot_uuid=@ROOT_B_PARTUUID@
+else
+  set slot_linux=/slot-a/Image
+  set slot_dtb=/slot-a/@DTB_NAME@
+  set slot_uuid=@ROOT_A_PARTUUID@
+fi
+
+linux $slot_linux root=PARTUUID=$slot_uuid rootfstype=ext4 rootwait
+devicetree $slot_dtb
+boot
