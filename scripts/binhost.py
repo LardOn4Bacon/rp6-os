@@ -221,8 +221,9 @@ def install_overlay_repo(root: Path) -> None:
     (repos / "rp6-os.conf").write_text(snippet, encoding="utf-8")
 
 
-def vdb_cpvs(root: Path) -> set[str]:
-    found: set[str] = set()
+def vdb_counters(root: Path) -> dict[str, str]:
+    """Installed CPV to the vdb COUNTER. A merge, including a rebuild, increments it."""
+    found: dict[str, str] = {}
     vdb = root / "var/db/pkg"
     if not vdb.is_dir():
         return found
@@ -230,9 +231,31 @@ def vdb_cpvs(root: Path) -> set[str]:
         if not cat.is_dir() or cat.name.startswith("."):
             continue
         for pkg in cat.iterdir():
-            if pkg.is_dir() and (pkg / "CONTENTS").is_file():
-                found.add(f"{cat.name}/{pkg.name}")
+            if not pkg.is_dir() or not (pkg / "CONTENTS").is_file():
+                continue
+            counter = pkg / "COUNTER"
+            text = counter.read_text(encoding="utf-8").strip() if counter.is_file() else ""
+            found[f"{cat.name}/{pkg.name}"] = text
     return found
+
+
+def cpvs_to_republish(
+    needed: set[str], before: dict[str, str], after: dict[str, str], packaged: set[str]
+) -> list[str]:
+    """Runtime packages this job installed or rebuilt that are not already in PKGDIR.
+
+    An untouched stage package has the same COUNTER and is skipped. The
+    install root is that stage. A USE rebuild, such as pambase with
+    elogind, keeps the same CPV and changes the COUNTER.
+    """
+    chosen: list[str] = []
+    for cpv in sorted(needed & set(after)):
+        if before.get(cpv) == after[cpv]:
+            continue
+        if cpv in packaged:
+            continue
+        chosen.append(cpv)
+    return chosen
 
 
 def already_packaged(root: Path, cpv: str) -> bool:
@@ -289,19 +312,18 @@ def runtime_cpvs(root: Path, wanted: list[str]) -> set[str]:
     return found
 
 
-def republish(root: Path, needed: set[str], before: set[str]) -> None:
-    """Copy new runtime packages that came from Gentoo's binhost into ours.
+def republish(root: Path, needed: set[str], before: dict[str, str]) -> None:
+    """Copy runtime packages this job installed or rebuilt into PKGDIR.
 
     FEATURES=buildpkg records packages this job compiles. A dependency
     installed with getbinpkg is not in PKGDIR, and the install job has no
-    other binhost. quickpkg republishes those. The stage's original vdb
-    is skipped: the install root is that same stage. Build tools such as
-    clang are not in the runtime set, so they are not packed.
+    other binhost. quickpkg republishes those, including a stage package
+    whose COUNTER changed. Build tools such as clang are not in the
+    runtime set, so they are not packed.
     """
-    installed = vdb_cpvs(root)
-    for cpv in sorted(needed & installed - before):
-        if already_packaged(root, cpv):
-            continue
+    after = vdb_counters(root)
+    packaged = {cpv for cpv in needed if already_packaged(root, cpv)}
+    for cpv in cpvs_to_republish(needed, before, after, packaged):
         print(f"RP6_QUICKPKG {cpv}", flush=True)
         proc = chroot(root, "quickpkg --include-config=y =" + cpv, capture_output=True)
         if proc.returncode != 0:
@@ -557,7 +579,7 @@ def build() -> None:
     try:
         mount_overlay(root, mounts)
         write_make_conf(root, pins, buildpkg=True)
-        before = vdb_cpvs(root)
+        before = vdb_counters(root)
         info = chroot(
             root,
             "portageq envvar CFLAGS; portageq envvar USE; portageq envvar VIDEO_CARDS; portageq envvar BINPKG_FORMAT",
@@ -860,6 +882,23 @@ def self_test() -> None:
         )
         == "llvm-core/clang-linker-config-23"
     )
+    needed = {
+        "sys-auth/pambase-20251104-r1",
+        "sys-apps/pciutils-3.15.0",
+        "media-libs/mesa-26.2.7",
+        "app-shells/bash-5.2",
+    }
+    before = {"sys-auth/pambase-20251104-r1": "40", "app-shells/bash-5.2": "12"}
+    after = {
+        "sys-auth/pambase-20251104-r1": "90",
+        "sys-apps/pciutils-3.15.0": "91",
+        "media-libs/mesa-26.2.7": "92",
+        "app-shells/bash-5.2": "12",
+    }
+    assert cpvs_to_republish(needed, before, after, {"media-libs/mesa-26.2.7"}) == [
+        "sys-apps/pciutils-3.15.0",
+        "sys-auth/pambase-20251104-r1",
+    ]
     sample = "CPV: app-editors/nano-9.3\nUSE: ncurses nls\n\nCPV: media-libs/mesa-26.2.7\nUSE: vulkan\n"
     assert use_for(sample, "app-editors/nano-9.3") == "ncurses nls"
     assert use_for(sample, "missing") == ""
