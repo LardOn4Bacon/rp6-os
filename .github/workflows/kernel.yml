@@ -1,0 +1,49 @@
+name: kernel
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Native arm64, same hosted runner as the binhost. The Pocket 6 DTB is
+# not loaded by qemu-system-aarch64 -M virt. This job does not boot it.
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Relative links and blob guard
+        run: python3 scripts/check_repo.py
+
+      - name: Kernel build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            dwarves zstd curl patch kmod
+
+      - name: Build Image, modules, and the Pocket 6 DTB
+        env:
+          WORK_DIR: ${{ runner.temp }}/rp6-os-kernel
+        run: python3 scripts/build_kernel.py
+
+      - name: Artifact sizes
+        run: find "${{ runner.temp }}/rp6-os-kernel/out" -type f -printf '%s %p\n'
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-qcs8550-rp6
+          path: |
+            ${{ runner.temp }}/rp6-os-kernel/out/Image
+            ${{ runner.temp }}/rp6-os-kernel/out/qcs8550-retroidpocket-rp6.dtb
+            ${{ runner.temp }}/rp6-os-kernel/out/rp6-modules.tar.zst
+            ${{ runner.temp }}/rp6-os-kernel/out/kernel.config
+            ${{ runner.temp }}/rp6-os-kernel/out/kernel-manifest.txt
+          if-no-files-found: error
+          compression-level: 0
