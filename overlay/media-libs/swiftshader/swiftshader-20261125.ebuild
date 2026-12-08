@@ -29,6 +29,14 @@ KEYWORDS="~arm64"
 src_configure() {
 	local mycmakeargs=(
 		-DCMAKE_BUILD_TYPE=Release
+		# Gentoo's cmake.eclass forces BUILD_SHARED_LIBS=ON. That turns
+		# marl and the vk_* components into shared libraries.
+		# libvk_swiftshader.so then needs libmarl.so.1, libvk_device.so,
+		# libvk_pipeline.so, libvk_system.so, and libvk_wsi.so, which this
+		# ebuild does not install. The loader fails vkCreateInstance with
+		# VK_ERROR_INCOMPATIBLE_DRIVER (-9) and gamescope aborts.
+		# Upstream's own build leaves those components static.
+		-DBUILD_SHARED_LIBS=OFF
 		-DREACTOR_BACKEND=LLVM
 		-DSWIFTSHADER_LLVM_VERSION=10.0
 		-DSWIFTSHADER_BUILD_TESTS=OFF
