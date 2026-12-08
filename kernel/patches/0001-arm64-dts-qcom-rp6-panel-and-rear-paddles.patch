@@ -1,0 +1,210 @@
+SPDX-License-Identifier: BSD-3-Clause
+
+arm64: dts: qcom: rp6: attach the internal panel and the rear paddles
+
+The unpatched v7.4-rc6 board file has no panel node and no rear
+paddles. This patch adds both. It does not add a firmware blob.
+
+Panel compatible. The in-tree driver matches "retroidpocket,rp6-panel"
+to the 1080x1920, 120 Hz, DSC Pocket 6 sequence, and "visionox,vtdr6130"
+to a different 1080x2400 sequence. The binding requires the Pocket 6
+string to be followed by that visionox fallback. ROCKNIX's string
+"vtdr6130,rp6" is in neither the match table nor the binding, so this
+node does not use it. The node is:
+
+    compatible = "retroidpocket,rp6-panel", "visionox,vtdr6130";
+
+DSI port. Retroid's published tree (RetroidPocket/linux branch
+retroidpocket/v7.3, arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts)
+and ROCKNIX's board file both put the panel on &mdss_dsi0. In
+sm8550.dtsi that label is dsi@ae94000. The shared qcs8550-ayntec-common.dtsi
+leaves an empty panel@0 on &mdss_dsi1, and this board file disables
+that controller. This patch keeps DSI1 disabled and enables DSI0.
+Reset is TLMM gpio 133, the shared dsi_p_rst pinctrl. Supplies follow
+Retroid's dts: vdd is vreg_l11b_1p2, vddio is vreg_l12b_1p8, vci is
+vreg_l13b_3p0, vdd18 is vdd_disp_1v8, vdd28 is vdd_disp_2v8.
+rotation = <270> is the value in both Retroid's dts and ROCKNIX's dts.
+vdd18 and vdd28 are requested only for the Pocket 6 compatible; see
+the panel-driver patch. Retroid's dts is SPDX BSD-3-Clause, copyright
+Teguh Sobirin. The supply phandles and the gpio are taken from that
+file. The rest of Retroid's dts is not.
+
+Rear paddles. From ROCKNIX's qcs8550-retroidpocket-rp6.dts (SPDX
+BSD-3-Clause, copyright ROCKNIX). The GPIO numbers and keycodes are
+copied. The rest of that file is not:
+
+    Back Paddle Left,  TLMM gpio 57, GPIO_ACTIVE_LOW, BTN_Z
+    Back Paddle Right, TLMM gpio 58, GPIO_ACTIVE_LOW, BTN_C
+
+Pull-up, drive-strength 2, debounce 15 ms. The existing volume-up
+pinctrl stays on the gpio-keys node.
+
+CDSP. The shared dtsi sets &remoteproc_cdsp status okay with AYN
+firmware names. Phase 1 does not load another product's CDSP blobs,
+so this board disables that node. The firmware-name strings in the
+shared file are left as they are.
+
+Still open, and not instantiated by this patch:
+
+- Gamepad. ROCKNIX's qcs8550-retroidpocket-rp6.dts includes
+  qcs8550-ayn-common.dtsi. That included file contains this node
+  (SPDX BSD-3-Clause, copyright Teguh Sobirin):
+
+      &uart15 {
+          status = "okay";
+
+          gamepad: gamepad {
+              compatible = "gamepad,rsinput";
+
+              gamepad-name = "AYN Odin2 Gamepad";
+              gamepad-bus = <0x0003>;
+              gamepad-vid = <0x2020>;
+              gamepad-pid = <0x3001>;
+              gamepad-rev = <0x0001>;
+
+              vdd-supply = <&vreg_bob2>;
+              enable-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+              pinctrl-0 = <&mcu_en_active>;
+              pinctrl-names = "default";
+          };
+      };
+
+  Linux v7.4-rc6 has no driver for "gamepad,rsinput". This DTB does
+  not create the node.
+
+- Joystick RGB. ROCKNIX adds heroic,htr3212 controllers. No mainline
+  driver. Not added.
+
+- Touch. The mainline board node is unchanged: focaltech,ft5426,
+  interrupt gpio 15, reset gpio 14, pinctrl names ts_p_* which the
+  shared file muxes as gpio 24 and gpio 25. That mismatch is still open.
+
+- Haptics. No pm8550b_haptics node in the mainline board file or the
+  shared file. Not added.
+
+- qcom,msm-id and qcom,board-id. Retroid's RP6 dts sets
+  qcom,msm-id = <603 0x20000> and qcom,board-id = <0x1001f 0>.
+  ROCKNIX sets qcom,msm-id = <0x25b 0x20000> and
+  qcom,board-id = <0x1001f 0x00>. 0x25b is 603. The mainline board
+  file does not set either property, and this patch does not add
+  them. Phase 1 passes this DTB from the loader. Untested on device.
+
+- Top-dpad variant, qcs8550-retroidpocket-rp6-top-dpad.dts. Not
+  applied. Which shell this unit has is still unverified.
+
+- ADSP and speaker calibration. The mainline board file already names
+  qcom/sm8550/retroidpocket/rp6/adsp.mbn, adsp_dtb.mbn, and
+  aw883xx_acf.bin. Those blobs are not in this tree and are not built
+  into the kernel. Audio stays a gap until the files are read off the
+  owner's unit.
+
+- USB-C DisplayPort, the fuel gauge, and sleep. Not touched.
+
+QEMU. qemu-system-aarch64 -M virt does not load
+qcs8550-retroidpocket-rp6.dtb. Nothing in this patch boots that DTB.
+
+Untested on device.
+
+--- a/arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts
++++ b/arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts
+@@ -7,6 +7,7 @@
+ 
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/input/linux-event-codes.h>
+ #include "qcs8550-ayntec-common.dtsi"
+ 
+ &{/} {
+@@ -100,6 +101,92 @@
+ 	status = "disabled";
+ };
+ 
++/*
++ * Internal panel on DSI0 (dsi@ae94000). The shared file's empty panel@0
++ * is on DSI1, and this board leaves DSI1 disabled. Retroid's published
++ * v7.3 dts and ROCKNIX both wire the panel to DSI0.
++ *
++ * compatible is the mainline binding pair, not ROCKNIX's "vtdr6130,rp6".
++ * The driver matches "retroidpocket,rp6-panel" and selects the 1080x1920
++ * RP6 init sequence. "visionox,vtdr6130" is the binding's fallback and
++ * selects a different 1080x2400 sequence, so it must not be the only
++ * string. Supply phandles and reset gpio 133 follow Retroid's RP6 dts.
++ * rotation 270 and the rear-paddle GPIOs follow ROCKNIX.
++ */
++&mdss_dsi0 {
++	vdda-supply = <&vreg_l3e_1p2>;
++	status = "okay";
++
++	panel@0 {
++		compatible = "retroidpocket,rp6-panel", "visionox,vtdr6130";
++		reg = <0>;
++
++		pinctrl-0 = <&dsi_p_rst_active>, <&dsi_p_te_active>;
++		pinctrl-1 = <&dsi_p_rst_suspend>, <&dsi_p_te_suspend>;
++		pinctrl-names = "default", "sleep";
++
++		vdd-supply = <&vreg_l11b_1p2>;
++		vddio-supply = <&vreg_l12b_1p8>;
++		vci-supply = <&vreg_l13b_3p0>;
++		vdd18-supply = <&vdd_disp_1v8>;
++		vdd28-supply = <&vdd_disp_2v8>;
++
++		reset-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>;
++
++		rotation = <270>;
++
++		port {
++			panel0_in: endpoint {
++				remote-endpoint = <&mdss_dsi0_out>;
++			};
++		};
++	};
++};
++
++&mdss_dsi0_out {
++	remote-endpoint = <&panel0_in>;
++	data-lanes = <0 1 2 3>;
++};
++
++&mdss_dsi0_phy {
++	vdds-supply = <&vreg_l1e_0p88>;
++	status = "okay";
++};
++
++&gpio_keys {
++	pinctrl-0 = <&volume_up_n>, <&paddle_keys_default>;
++
++	key-paddle-left {
++		label = "Back Paddle Left";
++		debounce-interval = <15>;
++		gpios = <&tlmm 57 GPIO_ACTIVE_LOW>;
++		linux,code = <BTN_Z>;
++	};
++
++	key-paddle-right {
++		label = "Back Paddle Right";
++		debounce-interval = <15>;
++		gpios = <&tlmm 58 GPIO_ACTIVE_LOW>;
++		linux,code = <BTN_C>;
++	};
++};
++
++&tlmm {
++	paddle_keys_default: paddle-keys-default-state {
++		pins = "gpio57", "gpio58";
++		function = "gpio";
++		bias-pull-up;
++		drive-strength = <2>;
++		input-enable;
++	};
++};
++
++/* Shared dtsi points CDSP at AYN firmware paths. Phase 1 does not load those. */
++&remoteproc_cdsp {
++	status = "disabled";
++};
++
++
+ &pmk8550_pwm {
+ 	status = "okay";
+ };
