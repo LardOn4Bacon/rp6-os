@@ -75,6 +75,7 @@ CONTRACT = {
     "CONFIG_DRM_MSM": "m",
     "CONFIG_DRM_PANEL_VISIONOX_VTDR6130": "m",
     "CONFIG_INPUT_EVDEV": "y",
+    "CONFIG_INPUT_UINPUT": "y",
     "CONFIG_INPUT_JOYSTICK": "y",
     "CONFIG_JOYSTICK_RSINPUT": "y",
     "CONFIG_SERIAL_DEV_BUS": "y",
@@ -682,6 +683,8 @@ def self_test() -> None:
     fragment = FRAGMENT.read_text(encoding="utf-8")
     if "CONFIG_JOYSTICK_RSINPUT=y" not in fragment:
         die("fragment does not build the gamepad driver in")
+    if "CONFIG_INPUT_UINPUT=y" not in fragment:
+        die("fragment does not build uinput in")
     kernel_workflow = (REPO / ".github" / "workflows" / "kernel.yml").read_text(encoding="utf-8")
     if 'branches: [main, "cursor/**"]' not in kernel_workflow:
         die("kernel workflow does not run on cursor branches")

@@ -361,7 +361,7 @@ def install_ready_service(root: Path) -> None:
 def fstab_text(root_partuuid: str, layout: dict[str, str]) -> str:
     rows = [
         f"PARTUUID={root_partuuid}  /  ext4  defaults  0  1",
-        f"PARTUUID={mbr_partuuid(layout, 1)}  /boot/efi  vfat  defaults,umask=0077,nofail  0  2",
+        f"PARTUUID={mbr_partuuid(layout, 1)}  /boot/efi  vfat  defaults,sync,flush,umask=0077,nofail  0  2",
         f"PARTUUID={mbr_partuuid(layout, 4)}  /var/lib/rp6/data  ext4  defaults,nofail  0  2",
         "",
     ]
@@ -667,6 +667,7 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         ("data_partition", "placeholder-256MiB"),
         ("qemu_console", "ttyAMA0-not-in-bls"),
         ("ready_service", "rp6-ready"),
+        ("diag_service", "rp6-diag"),
         ("gamepad_map", GAMEPAD_MAP_REL),
         ("gamepad_udev_rule", "none"),
         ("qemu", "qemu-boot-job"),
@@ -786,6 +787,22 @@ def self_test() -> None:
         die("session command drifted")
     if "fastboot" in (REPO / "boot" / "rp6-session.initd").read_text(encoding="utf-8").casefold():
         die("session service names fastboot")
+    diag_init = (REPO / "boot" / "rp6-diag.initd").read_text(encoding="utf-8")
+    if "command_background=true" not in diag_init or "rp6-diag early" not in diag_init:
+        die("diag service does not write the early log before it backgrounds")
+    if "fastboot" in diag_init.casefold():
+        die("diag service names fastboot")
+    ready_body = ready.split("start()", 1)[1]
+    if ready_body.find("wait_diag") < 0 or ready_body.find("wait_diag") > ready_body.find("RP6OS_READY"):
+        die("ready service does not wait for the diag log before the marker")
+    if "/run/rp6-diag/capture-done" not in ready:
+        die("ready service does not look for the diag flush flag")
+    fstab = fstab_text(mbr_partuuid(layout, 2), layout)
+    if "sync,flush" not in fstab:
+        die("fstab does not mount the ESP synchronously")
+    proc = subprocess.run([sys.executable, str(REPO / "boot" / "rp6-diag"), "--self-test"], check=False)
+    if proc.returncode != 0:
+        die("rp6-diag self-test failed")
     print("self-test ok", flush=True)
 
 

@@ -6,7 +6,9 @@ Leave OpenABL at 1.2. A newer OpenABL does not start Zaviya's boot images, and t
 
 ## On Windows 10
 
-The image file is `rp6-os-sd.img.zst`, a zstd-compressed disk image. Decompress it with the Windows build of zstd (`zstd -d rp6-os-sd.img.zst`). That writes `rp6-os-sd.img`. The file you write to the card is that `.img`, the whole disk, not a file copied into a folder on the card.
+The image file is `rp6-os-sd.img.zst`, a zstd-compressed disk image. Download it from the [sd-image workflow on main](https://github.com/LardOn4Bacon/rp6-os/actions/workflows/sd-image.yml?query=branch%3Amain). Open the newest successful run. The artifact is named `sd-image-mbr`. Inside it, the image is `rp6-os-sd.img.zst` and the checksum file next to it is `rp6-os-sd.img.zst.sha256`. GitHub requires you to be signed in to download Actions artifacts.
+
+Decompress `rp6-os-sd.img.zst` with the Windows build of zstd (`zstd -d rp6-os-sd.img.zst`). That writes `rp6-os-sd.img`. The file you write to the card is that `.img`, the whole disk, not a file copied into a folder on the card.
 
 Either of these writers works:
 
@@ -27,6 +29,16 @@ Put the card in the slot. Hold Volume Down while pressing power. The screen open
 Volume Up and Volume Down move the highlight. Power selects. Do not confirm an item that says flash, fastboot, EDL, or uninstall.
 
 The menu remembers Device model and Boot mode. That is the bootloader already on the device saving its own menu. It is not a bootloader update.
+
+## First test
+
+Untested on device. The card writes a plain-text log on the FAT volume while it is on, so you can read it on Windows. There is no terminal on the handheld.
+
+1. Write the card, boot it with the steps above, and wait 3 minutes. Then do the button test while the log window is open: press every button once, move both sticks fully, pull both triggers, and press both rear paddles. Volume and power are fine to press too.
+2. Note what the screen shows: OpenABL, then black, text, a Steam window, or an error.
+3. Hold power to turn it off, put the card in the PC, zip the `rp6os-logs` folder, and send it.
+
+Windows shows the FAT volume as RP6-ESP. The folder for that boot is `rp6os-logs\<boot-number>-<slot>`. The highest boot number is the latest one. `input.txt` is the button test. The log does not change the boot menu files.
 
 ## Back to Armada
 
