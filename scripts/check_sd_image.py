@@ -6,18 +6,19 @@ read-only. It does not boot QEMU and it does not talk to a device.
 
 What is checked:
 
-- GPT label, disk GUID, four packed partitions, the pinned names,
-  PARTUUIDs, type GUIDs, and the pinned ESP and data sizes.
-- Partition names are not Android internal-storage names.
-- ESP has \\EFI\\BOOT\\BOOTAA64.EFI (PE machine 0xAA64, not ELF, GRUB
-  marker), grub.cfg, a 1024-byte grubenv, per-slot Image and DTB.
-- grub.cfg is the rendered boot/grub.cfg.in. It uses devicetree for
-  the board and does not pass dtb=. Manufacturer QEMU skips that DTB.
+- MBR (dos) label, disk signature, four packed partitions, type c on
+  the bootable FAT partition and type da on the other three, and the
+  pinned ESP and data sizes. Partitions have no names.
+- blkid PARTUUID values are the disk signature plus the partition number.
+- ESP has loader/loader.conf, the two Type #1 entries, a per-slot
+  Image, and dtbs/qcom/qcs8550-retroidpocket-rp6.dtb. It has no
+  EFI/BOOT/BOOTAA64.EFI. The entries name the slot kernel and the slot
+  root PARTUUID, and they do not name an initrd or a devicetree.
 - Both roots contain the OpenRC stage: aarch64 /usr/bin/init (sysvinit),
   aarch64 /usr/bin/openrc, inittab mentioning openrc, no systemd pid 1,
-  a -rp6os modules tree, grub-editenv, and the rp6-ready service in
-  the default runlevel. Slot B matches slot A except fstab's root
-  PARTUUID and /etc/rp6-os-slot.
+  a -rp6os modules tree, and the rp6-ready service in the default
+  runlevel. Slot B matches slot A except fstab's root PARTUUID and
+  /etc/rp6-os-slot.
 - File names across the image have no firmware suffix and no ABL or
   fastboot name. The ESP, /etc, and /boot are scanned for the words
   fastboot, abl_a, and abl_b. OpenRC's fsck script, the root remount
@@ -32,7 +33,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -45,10 +45,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sd_layout import (  # noqa: E402
     AARCH64_MACHINE,
     CONTENT_NEEDLES,
+    DTB_REL,
     LAYOUT_PATH,
+    LOADER_CONF,
+    MODEL_NAME,
     PAYLOAD_NEEDLES,
     PANEL_COMPATIBLE,
-    PE_MACHINE_ARM64,
     REPO,
     LayoutError,
     assert_partition_table,
@@ -58,10 +60,13 @@ from sd_layout import (  # noqa: E402
     elf_machine,
     image_ok,
     load_layout,
-    parse_grubenv,
-    pe_machine,
+    mbr_partuuid,
+    loader_default,
+    parse_entry,
+    pick_filename,
     read_partition_table,
-    render_grub,
+    render_entry,
+    stock_entries,
 )
 
 
@@ -128,6 +133,22 @@ def wait_partitions(device: str, count: int) -> list[str]:
             subprocess.run(["partx", "-u", device], check=False)
         time.sleep(0.1)
     die(f"{device} did not expose {count} openable partitions")
+
+
+def find_optional(root: Path, parts: list[str]) -> Path | None:
+    current = root
+    for part in parts:
+        if not current.is_dir():
+            return None
+        match = None
+        for child in current.iterdir():
+            if child.name.casefold() == part.casefold():
+                match = child
+                break
+        if match is None:
+            return None
+        current = match
+    return current
 
 
 def find_ci(root: Path, parts: list[str]) -> Path:
@@ -272,27 +293,16 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
         die(f"{slot_name} has usr/lib/systemd/systemd")
     require_elf(slot, "usr/bin/init")
     openrc = require_elf(slot, "usr/bin/openrc")
-    editenv = None
-    for rel in ("usr/bin/grub-editenv", "usr/sbin/grub-editenv"):
+    for rel in ("usr/bin/grub-editenv", "usr/sbin/grub-editenv", "usr/bin/grub-mkimage", "usr/sbin/grub-mkimage"):
         if resolve_inside(slot, rel) is not None:
-            editenv = require_elf(slot, rel)
-            break
-    if editenv is None:
-        die(f"{slot_name} has no grub-editenv")
-    mkimage = None
-    for rel in ("usr/bin/grub-mkimage", "usr/sbin/grub-mkimage"):
-        if resolve_inside(slot, rel) is not None:
-            mkimage = require_elf(slot, rel)
-            break
-    if mkimage is None:
-        die(f"{slot_name} has no grub-mkimage")
+            die(f"{slot_name} still has {rel}")
     marker = (slot / "etc" / "rp6-os-slot").read_text(encoding="utf-8")
     if marker != slot_name + "\n":
         die(f"{slot_name} marker is {marker!r}")
     fstab = (slot / "etc" / "fstab").read_text(encoding="utf-8")
     if root_partuuid(fstab) != root_uuid:
         die(f"{slot_name} fstab root is not {root_uuid}")
-    if layout["ESP_PARTUUID"] not in fstab or layout["DATA_PARTUUID"] not in fstab:
+    if mbr_partuuid(layout, 1) not in fstab or mbr_partuuid(layout, 4) not in fstab:
         die(f"{slot_name} fstab does not mount the ESP and the data partition")
     for needle in CONTENT_NEEDLES:
         if needle.decode("ascii") in fstab.casefold():
@@ -392,63 +402,63 @@ def check_image(image: Path, layout: dict[str, str]) -> None:
         if blkid_tag(nodes[0], "LABEL") != layout["ESP_LABEL"]:
             die(f"ESP label is {blkid_tag(nodes[0], 'LABEL')!r}")
         esp_part = blkid_tag(nodes[0], "PARTUUID").lower()
-        if esp_part and esp_part != layout["ESP_PARTUUID"]:
+        if esp_part != mbr_partuuid(layout, 1):
             die(f"ESP PARTUUID is {esp_part}")
-        for node, label, fs_uuid in (
-            (nodes[1], layout["ROOT_A_LABEL"], layout["ROOT_A_FS_UUID"]),
-            (nodes[2], layout["ROOT_B_LABEL"], layout["ROOT_B_FS_UUID"]),
-            (nodes[3], layout["DATA_LABEL"], layout["DATA_FS_UUID"]),
+        for number, node, label, fs_uuid in (
+            (2, nodes[1], layout["ROOT_A_LABEL"], layout["ROOT_A_FS_UUID"]),
+            (3, nodes[2], layout["ROOT_B_LABEL"], layout["ROOT_B_FS_UUID"]),
+            (4, nodes[3], layout["DATA_LABEL"], layout["DATA_FS_UUID"]),
         ):
             if blkid_tag(node, "LABEL") != label:
                 die(f"{node} label is {blkid_tag(node, 'LABEL')!r}")
             if blkid_tag(node, "UUID").lower() != fs_uuid:
                 die(f"{node} filesystem UUID is {blkid_tag(node, 'UUID')!r}")
             partuuid = blkid_tag(node, "PARTUUID").lower()
-            if partuuid and partuuid not in {layout["ROOT_A_PARTUUID"], layout["ROOT_B_PARTUUID"], layout["DATA_PARTUUID"]}:
+            if partuuid != mbr_partuuid(layout, number):
                 die(f"{node} PARTUUID is {partuuid}")
-        boot = find_ci(esp, ["EFI", "BOOT"])
-        efi = find_ci(boot, ["BOOTAA64.EFI"])
-        if not efi.is_file():
-            die("ESP has no EFI/BOOT/BOOTAA64.EFI")
-        efi_blob = efi.read_bytes()
-        if elf_machine(efi_blob) is not None:
-            die("BOOTAA64.EFI is an ELF")
-        if pe_machine(efi_blob) != PE_MACHINE_ARM64:
-            die("BOOTAA64.EFI is not PE machine 0xAA64")
-        if b"GRUB" not in efi_blob or len(efi_blob) < 64 * 1024:
-            die("BOOTAA64.EFI does not look like a GRUB arm64 image")
-        cfg = find_ci(boot, ["grub.cfg"]).read_text(encoding="utf-8")
-        if cfg != render_grub(layout):
-            die("grub.cfg does not match boot/grub.cfg.in")
-        env = parse_grubenv(find_ci(boot, ["grubenv"]).read_bytes())
-        if env.get("boot_slot") != "a" or env.get("boot_counter") != "0":
-            die(f"grubenv is {env}")
-        if set(env) != {"boot_slot", "boot_counter"}:
-            die(f"grubenv has extra keys {sorted(env)}")
+        if find_optional(esp, ["EFI"]) is not None:
+            die("ESP has an EFI directory")
+        loader = find_ci(esp, ["loader", "loader.conf"]).read_text(encoding="utf-8")
+        if loader != LOADER_CONF:
+            die("loader.conf is not the shipped default")
+        if loader_default(loader) != "rp6os-a*":
+            die("loader.conf default is not rp6os-a*")
+        entry_a, entry_b = stock_entries(layout)
+        parsed = []
+        for entry in (entry_a, entry_b):
+            path = find_ci(esp, ["loader", "entries", entry["filename"]])
+            body = path.read_text(encoding="utf-8")
+            if body != render_entry(entry):
+                die(f"{entry['filename']} does not match the rendered entry")
+            fields = parse_entry(entry["filename"], body)
+            if "devicetree" in body or "\ninitrd " in body:
+                die(f"{entry['filename']} names a devicetree or initrd")
+            parsed.append((entry["filename"], fields))
+            print(f"RP6_BLS_{entry['filename']}_BEGIN", flush=True)
+            print(body, end="" if body.endswith("\n") else "\n", flush=True)
+            print(f"RP6_BLS_{entry['filename']}_END", flush=True)
+        if pick_filename(parsed, loader_default(loader)) != entry_a["filename"]:
+            die("the shipped entries do not pick slot A")
         for slot in ("slot-a", "slot-b"):
-            slot_dir = find_ci(esp, [slot])
-            image_file = find_ci(slot_dir, ["Image"])
-            dtb_file = find_ci(slot_dir, [layout["DTB_NAME"]])
-            if not image_ok(image_file.read_bytes()):
+            image_file = find_ci(esp, [slot, "Image"])
+            image_blob = image_file.read_bytes()
+            if not image_ok(image_blob):
                 die(f"{slot} Image failed the arm64 check")
-            dtb_blob = dtb_file.read_bytes()
-            if not dtb_ok(dtb_blob):
-                die(f"{slot} DTB failed the FDT check")
-            if PANEL_COMPATIBLE not in dtb_blob:
-                die(f"{slot} DTB lost the panel compatible")
+            # OpenABL starts a PE EFI stub. An ELF is the ABL shape.
+            if elf_machine(image_blob) is not None or image_blob[:2] != b"MZ":
+                die(f"{slot} Image is not an EFI stub")
         if sha256_file(find_ci(esp, ["slot-a", "Image"])) != sha256_file(find_ci(esp, ["slot-b", "Image"])):
             die("slot kernel Images differ")
-        if sha256_file(find_ci(esp, ["slot-a", layout["DTB_NAME"]])) != sha256_file(
-            find_ci(esp, ["slot-b", layout["DTB_NAME"]])
-        ):
-            die("slot DTBs differ")
-        moddir = find_ci(boot, ["arm64-efi"])
-        find_ci(moddir, ["fdt.mod"])
-        find_ci(moddir, ["linux.mod"])
-        find_ci(moddir, ["smbios.mod"])
-        find_ci(moddir, ["echo.mod"])
-        openrc_a = check_root(slot_a, layout, layout["ROOT_A_PARTUUID"], "a")
-        openrc_b = check_root(slot_b, layout, layout["ROOT_B_PARTUUID"], "b")
+        dtb_file = find_ci(esp, list(DTB_REL))
+        dtb_blob = dtb_file.read_bytes()
+        if not dtb_ok(dtb_blob):
+            die("menu DTB failed the FDT check")
+        if PANEL_COMPATIBLE not in dtb_blob or MODEL_NAME.encode("ascii") not in dtb_blob:
+            die("menu DTB lost the panel compatible or the model name")
+        if b"vtdr6130,rp6" in dtb_blob:
+            die("menu DTB contains ROCKNIX's panel compatible")
+        openrc_a = check_root(slot_a, layout, mbr_partuuid(layout, 2), "a")
+        openrc_b = check_root(slot_b, layout, mbr_partuuid(layout, 3), "b")
         if openrc_a != openrc_b:
             die("slot copies of usr/bin/openrc differ")
         release_a = [path.name for path in (slot_a / "usr/lib/modules").iterdir() if path.name.endswith("-rp6os")]
@@ -459,7 +469,7 @@ def check_image(image: Path, layout: dict[str, str]) -> None:
         fstab_b = (slot_b / "etc" / "fstab").read_text(encoding="utf-8")
         if fstab_a == fstab_b:
             die("slot fstab files are identical")
-        if layout["ROOT_B_PARTUUID"] in fstab_a or layout["ROOT_A_PARTUUID"] in fstab_b:
+        if mbr_partuuid(layout, 3) in fstab_a or mbr_partuuid(layout, 2) in fstab_b:
             die("a slot fstab names the other slot's root")
         data_names = {path.name for path in data.iterdir()}
         if data_names - {"lost+found"}:
@@ -492,7 +502,7 @@ def check_image(image: Path, layout: dict[str, str]) -> None:
             subprocess.run(["umount", str(mount)], check=False)
         subprocess.run(["losetup", "-d", device], check=False)
         shutil.rmtree(scratch, ignore_errors=True)
-    print(r"ESP \EFI\BOOT\BOOTAA64.EFI", flush=True)
+    print(r"ESP \loader\entries BLS", flush=True)
     print("RP6_SD_IMAGE_CHECK=pass", flush=True)
     print(
         "QEMU boot is scripts/qemu_boot.py. This check does not boot the image. Untested on device.",
@@ -518,12 +528,12 @@ def materialize(image: Path) -> tuple[Path, Path | None]:
 
 def self_test() -> None:
     layout = load_layout(LAYOUT_PATH)
-    cfg = render_grub(layout)
-    commands = "\n".join(line.strip() for line in cfg.splitlines() if line.strip() and not line.strip().startswith("#"))
-    if "devicetree $slot_dtb" not in commands or re.search(r"(^|\s)dtb=", commands):
-        die("template check drifted")
-    if 'if [ "$machine_vendor" = "QEMU" ]; then' not in commands:
-        die("template check lost the virt branch")
+    entry_a, _entry_b = stock_entries(layout)
+    body = render_entry(entry_a)
+    if parse_entry(entry_a["filename"], body)["options"] != entry_a["options"]:
+        die("entry parse drifted")
+    if "devicetree" in body or "initrd" in body:
+        die("entry gained a devicetree or initrd")
     if bad_filename("lib/firmware/abl_a.mbn") is None:
         die("filename scan missed an ABL name")
     if bad_filename("usr/bin/openrc") is not None:
