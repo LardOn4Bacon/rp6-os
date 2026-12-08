@@ -1,0 +1,152 @@
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -182,6 +182,14 @@
+ #define VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA (VkStructureType)1000001002
+ #define VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA (VkStructureType)1000001003
+ 
++// rp6-os: SwiftShader advertises VK_KHR_external_memory_fd but not
++// VK_EXT_external_memory_dma_buf. The headless backend does not scan out,
++// so opaque fds stand in for dma-bufs and Mesa's WSI pNext is left off.
++// SwiftShader aborts on that pNext.
++static bool g_bHasDmaBuf = true;
++static VkExternalMemoryHandleTypeFlagBits g_externalMemoryHandleType =
++	VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++
+ struct wsi_image_create_info {
+ 	VkStructureType sType;
+ 	const void *pNext;
+@@ -567,6 +575,7 @@
+ 	};
+ 
+ 	std::vector< const char * > enabledExtensions;
++	bool bHasRobustness2 = false;
+ 
+ 	if ( GetBackend()->UsesVulkanSwapchain() )
+ 	{
+@@ -586,12 +595,30 @@
+ 		enabledExtensions.push_back( VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME );
+ 	}
+ 
++	uint32_t devExtProbeCount = 0;
++	vk.EnumerateDeviceExtensionProperties( physDev(), nullptr, &devExtProbeCount, nullptr );
++	std::vector<VkExtensionProperties> devExtProbe( devExtProbeCount );
++	vk.EnumerateDeviceExtensionProperties( physDev(), nullptr, &devExtProbeCount, devExtProbe.data() );
++	auto hasDevExt = [&]( const char *name ) {
++		for ( const auto &ext : devExtProbe )
++			if ( strcmp( name, ext.extensionName ) == 0 )
++				return true;
++		return false;
++	};
++	g_bHasDmaBuf = hasDevExt( VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME );
++	g_externalMemoryHandleType = g_bHasDmaBuf
++		? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
++		: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++	bHasRobustness2 = hasDevExt( VK_EXT_ROBUSTNESS_2_EXTENSION_NAME );
++
+ 	enabledExtensions.push_back( VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME );
+-	enabledExtensions.push_back( VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME );
++	if ( g_bHasDmaBuf )
++		enabledExtensions.push_back( VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME );
+ 
+ 	enabledExtensions.push_back( VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME );
+ 
+-	enabledExtensions.push_back( VK_EXT_ROBUSTNESS_2_EXTENSION_NAME );
++	if ( bHasRobustness2 )
++		enabledExtensions.push_back( VK_EXT_ROBUSTNESS_2_EXTENSION_NAME );
+ #if 0
+ 	enabledExtensions.push_back( VK_KHR_MAINTENANCE_5_EXTENSION_NAME );
+ #endif
+@@ -681,9 +708,11 @@
+ 
+ 	VkPhysicalDeviceRobustness2FeaturesEXT robustness2Features = {
+ 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+-		.pNext = std::exchange(features2.pNext, &robustness2Features),
++		.pNext = nullptr,
+ 		.nullDescriptor = VK_TRUE,
+ 	};
++	if ( bHasRobustness2 )
++		robustness2Features.pNext = std::exchange(features2.pNext, &robustness2Features);
+ 
+ 	VkResult res = vk.CreateDevice(physDev(), &deviceCreateInfo, nullptr, &m_device);
+ 	if ( res == VK_ERROR_NOT_PERMITTED_KHR && gamescope::Process::HasCapSysNice() )
+@@ -2077,7 +2106,7 @@
+ 	VkPhysicalDeviceExternalImageFormatInfo externalImageFormatInfo = {
+ 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+ 		.pNext = &modifierFormatInfo,
+-		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++		.handleType = g_externalMemoryHandleType,
+ 	};
+ 
+ 	VkPhysicalDeviceImageFormatInfo2 imageFormatInfo = {
+@@ -2331,7 +2360,7 @@
+ 		externalImageCreateInfo = {
+ 			.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+ 			.pNext = std::exchange(imageInfo.pNext, &externalImageCreateInfo),
+-			.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++			.handleTypes = g_externalMemoryHandleType,
+ 		};
+ 
+ 		imageInfo.tiling = tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+@@ -2351,7 +2380,7 @@
+ 
+ 	m_bTransferSrc = flags.bTransferSrc;
+ 
+-	if ( flags.bFlippable == true && tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT )
++	if ( flags.bFlippable == true && g_bHasDmaBuf && tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT )
+ 	{
+ 		// We want to scan-out the image
+ 		wsiImageCreateInfo = {
+@@ -2366,7 +2395,7 @@
+ 		externalImageCreateInfo = {
+ 			.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+ 			.pNext = std::exchange(imageInfo.pNext, &externalImageCreateInfo),
+-			.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++			.handleTypes = g_externalMemoryHandleType,
+ 		};
+ 	}
+ 
+@@ -2414,7 +2443,7 @@
+ 		VkMemoryDedicatedAllocateInfo memory_dedicated_info = {};
+ 		struct wsi_memory_allocate_info memory_wsi_info = {};
+ 
+-		if ( flags.bFlippable == true )
++		if ( flags.bFlippable == true && g_bHasDmaBuf )
+ 		{
+ 			memory_wsi_info = {
+ 				.sType = VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA,
+@@ -2437,7 +2466,7 @@
+ 			memory_export_info = {
+ 				.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+ 				.pNext = std::exchange(allocInfo.pNext, &memory_export_info),
+-				.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++				.handleTypes = g_externalMemoryHandleType,
+ 			};
+ 		}
+ 		
+@@ -2459,7 +2488,7 @@
+ 			importMemoryInfo = {
+ 					.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+ 					.pNext = std::exchange(allocInfo.pNext, &importMemoryInfo),
+-					.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++					.handleType = g_externalMemoryHandleType,
+ 					.fd = fd,
+ 			};
+ 		}
+@@ -2546,7 +2575,7 @@
+ 		const VkMemoryGetFdInfoKHR memory_get_fd_info = {
+ 			.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+ 			.memory = memoryHandle,
+-			.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++			.handleType = g_externalMemoryHandleType,
+ 		};
+ 		res = g_device.vk.GetMemoryFdKHR(g_device.device(), &memory_get_fd_info, &dmabuf.fd[0]);
+ 		if ( res != VK_SUCCESS ) {
+@@ -2859,7 +2888,7 @@
+ 	const VkMemoryGetFdInfoKHR memory_get_fd_info = {
+ 		.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+ 		.memory = m_vkImageMemory,
+-		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++		.handleType = g_externalMemoryHandleType,
+ 	};
+ 	int fence = -1;
+ 	VkResult res = g_device.vk.GetMemoryFdKHR(g_device.device(), &memory_get_fd_info, &fence);

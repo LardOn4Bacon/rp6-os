@@ -95,6 +95,10 @@ PATCHES=(
 	"${FILESDIR}"/${PN}-deprecated-stb.patch
 	"${FILESDIR}"/${PN}-subprojects.patch
 	"${FILESDIR}"/${PN}-no-git.patch
+	# Headless QEMU uses SwiftShader. It has opaque-fd export, not
+	# VK_EXT_external_memory_dma_buf or VK_EXT_robustness2, and it aborts
+	# on Mesa's WSI pNext. Turnip still takes the dma-buf path.
+	"${FILESDIR}"/${PN}-swiftshader-headless.patch
 )
 
 FILECAPS=(
