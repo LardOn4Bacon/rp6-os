@@ -82,7 +82,7 @@ Store page: 5.5 inch AMOLED, 1080p, 120 Hz [1]. LineageOS wiki: 5.5 in, 1920x108
 
 The panel driver in `v7.4-rc6` has a mode for `retroidpocket,rp6-panel`: 1080x1920, 120 Hz, 69 mm by 122 mm, 4 DSI lanes, RGB888, Display Stream Compression, non-continuous clock [11][14]. The binding text mirrored from v7.4-rc3 allows `retroidpocket,rp6-panel` as a fallback to `visionox,vtdr6130`, and lists Neil Armstrong (Linaro) as binding maintainer [15]. The cover letter for the board DT said panels were not part of that series [12]. The board file at `v7.4-rc6` still has no panel node. It only disables `&mdss_dsi1` and adds backlight and panel-rail regulators [8]. The shared file enables `&mdss_dsi1` with an empty `panel@0` and enables `&mdss_dp0` [9]. The Pocket 6 file then turns `dsi1` off [8]. **Mainline v7.4-rc6 will not light the internal panel, because nothing instantiates it. Open question: the driver exists and the board node does not.**
 
-ROCKNIX's board file, `next` on 2026-12-07, puts a panel on `&mdss_dsi0`, 4 data lanes, `rotation = <270>`, reset on TLMM gpio 133, compatible `"vtdr6130,rp6"` [17]. That compatible string is not the mainline one (`retroidpocket,rp6-panel`) [11]. **Open question which compatible the driver we ship must bind. Untested on device.**
+ROCKNIX's board file, `next` on 2026-12-07, puts a panel on `&mdss_dsi0`, 4 data lanes, `rotation = <270>`, reset on TLMM gpio 133, compatible `"vtdr6130,rp6"` [17]. That string is not in the mainline driver's match table. The driver matches `retroidpocket,rp6-panel` for the 1080x1920 Pocket 6 sequence and `visionox,vtdr6130` for a different 1080x2400 sequence [11]. The binding requires the Pocket 6 string followed by the visionox fallback [85]. Retroid's published RP6 dts uses `retroidpocket,rp6-panel` on `&mdss_dsi0` (`dsi@ae94000`), with reset gpio 133 and `rotation = <270>` [7][83]. The shared file's empty `panel@0` is on `&mdss_dsi1`, and the Pocket 6 file disables that controller [8][9]. The kernel we build follows Retroid and ROCKNIX onto DSI0 and uses the mainline compatible pair. See [Kernel pin](#kernel-pin). **Untested on device.**
 
 ### Touch
 
@@ -136,6 +136,20 @@ ROCKNIX's device page points suspend at a "Fake Suspend" page [16]. Holodor's re
 `qcs8550.dtsi` says QCS8550 boots using EFI and that XBL/UEFI describes most reserved regions in the EFI memory map [10]. That matches the boot chain below. No U-Boot port for Retroid's SM8550 devices was found. KettleLinux's Nova note says AYN's U-Boot is for Odin 2 boards and Retroid's U-Boot tree they looked at only had SM8250 [60]. **Open question if a U-Boot tree has appeared since that note.** rp6-os should not plan on U-Boot.
 
 The shared file's copyright header is Teguh Sobirin, 2025, BSD-3-Clause [9]. The Pocket 6 board file's copyright is ROCKNIX, 2026, BSD-3-Clause [8]. Kling's cover letter says ROCKNIX's history did not record the original DTS author [12].
+
+### Kernel pin
+
+The table above is the trees as read, before the patches in this repository.
+
+P1-4 builds mainline `v7.4-rc6`, commit `292ac9b693fa0ccb541abb54c60a8507507ce364` [81]. kernel.org's v7.x directory on 2026-12-07 stops at `linux-7.3.8`, and that tag has no `qcs8550-retroidpocket-rp6.dts` [82]. The board file and the panel driver's Pocket 6 match landed in the 7.4 cycle [8][11][13]. ROCKNIX's linux package, unless a device overrides it, is Linux 7.1.2 from kernel.org, and the SM8550 options file does not pin a git revision [18][55]. That DTS includes `qcs8550-ayn-common.dtsi`, not mainline's `qcs8550-ayntec-common.dtsi` [17]. Retroid's `retroidpocket/v7.3` is 7.3 plus their commits. It already has the panel node, and it is not a mainline tree [31][83]. The smaller change is two patches on the pinned tarball: [the board patch](kernel/patches/0001-arm64-dts-qcom-rp6-panel-and-rear-paddles.patch) and [the panel-rail patch](kernel/patches/0002-drm-panel-visionox-vtdr6130-rp6-rails.patch). The pin, including the archive SHA256 and the unpatched dts blob, is in [build/kernel.env](build/kernel.env).
+
+The panel `compatible` is `retroidpocket,rp6-panel`, `visionox,vtdr6130` [85]. The first string selects the Pocket 6 init sequence. The second is the binding's fallback and, on its own, selects the other panel [11]. ROCKNIX's `vtdr6130,rp6` is not used [17]. Supplies and reset gpio 133 follow Retroid's dts, which is SPDX BSD-3-Clause, copyright Teguh Sobirin [83]. The mainline driver only requested `vdd`, `vddio`, and `vci`. Retroid's Pocket 6 descriptor also requests `vdd18` and `vdd28`, the gpio rails already named `vdd_disp_1v8` and `vdd_disp_2v8` on the mainline board [8][83]. The second patch adds those two names for this compatible only. `rotation = <270>` and the rear paddles, TLMM gpio 57 as `BTN_Z` and gpio 58 as `BTN_C`, follow ROCKNIX's board file, SPDX BSD-3-Clause [17]. DSI1 stays disabled. `&remoteproc_cdsp` is disabled in this board file so phase 1 does not request the AYN CDSP names from the shared file [9].
+
+The gamepad `compatible`, from the dtsi ROCKNIX's board file includes, is `gamepad,rsinput` on `&uart15` [84]. v7.4-rc6 has no driver for that string, so this DTB does not contain the node. The board patch header lists the nodes that are still open: that gamepad, the `heroic,htr3212` LEDs, the touch GPIO mismatch, haptics, `qcom,msm-id` / `board-id`, the top-dpad variant, and the ADSP and speaker-calibration blobs the mainline board file already names.
+
+[kernel/rp6.fragment](kernel/rp6.fragment) is merged onto the arm64 defconfig. The SD boot path is the EFI stub (`Image`, not a ZBOOT image), `sdhci-msm`, ext4, and vfat. DRM is `msm` plus `panel-visionox-vtdr6130`. Input is gpio-keys and `edt-ft5x06`, which matches `focaltech,ft5426`. Wi-Fi is `ath12k` (the Kconfig text names WCN7850). Bluetooth is the QCA HCI UART protocol for `qcom,wcn7850-bt`. OpenRC needs devtmpfs. elogind's wiki asks for cgroup support and inotify [67]. The fragment also enables the cpu, memory, io, and pids controllers. `CONFIG_EXTRA_FIRMWARE` is empty. The devicetree may name a firmware file. The file is not in git and not in the kernel image. QEMU virt does not load `qcs8550-retroidpocket-rp6.dtb`, and the kernel CI job does not boot it. **Untested on device.**
+
+The binhost CFLAGS, `-O2 -pipe -march=armv8.2-a`, are not passed into this kernel build. Kbuild sets its own flags. Userspace stays on that march until open question 3 is answered.
 
 ## Boot chain
 
@@ -350,7 +364,7 @@ Phase 1 tickets are ordered. Each one is verifiable without the Pocket 6, except
 
 **P1-3. Binhost.** A native arm64 builder publishes `sys-apps/pciutils` (it is not already in the stage), then Mesa with `video_cards_freedreno`, and a second job installs both with `emerge -G` and no compiler [35][36][40]. The builder is a GitHub-hosted `ubuntu-24.04-arm` runner. crossdev spends the job on a toolchain before Mesa, and qemu-user is several times slower than native on that runner, so neither is the build path. CFLAGS are `-O2 -pipe -march=armv8.2-a` until open question 3 is answered [54]. Global USE is `-systemd elogind`. Mesa 26.2.7 has neither of those flags; `vulkan` plus `VIDEO_CARDS=freedreno` is what turns on Turnip, and `llvm` stays off. Done when the install job's log shows the binary install and no compiler invocation. Binpkg signing is not part of this ticket.
 
-**P1-4. Kernel and DTB.** CI builds `Image`, modules, and `qcs8550-retroidpocket-rp6.dtb` from a pinned tree. The overlay patch must attach the internal panel and the two back paddles, and it must record the compatible-string choice (`retroidpocket,rp6-panel` versus ROCKNIX's `vtdr6130,rp6`) [11][17]. Gamepad `compatible` stays an open question until the included dtsi is quoted in the commit message. Done when the CI artifact contains those three outputs and the patch header lists the still-open nodes. QEMU does not load this DTB. **Untested on device.**
+**P1-4. Kernel and DTB.** CI builds `Image`, modules, and `qcs8550-retroidpocket-rp6.dtb` from pinned mainline `v7.4-rc6`, commit `292ac9b693fa0ccb541abb54c60a8507507ce364` [81]. Stable `linux-7.3.8` does not contain that DTS [82]. The carried patches attach the internal panel on DSI0, compatible `retroidpocket,rp6-panel` with fallback `visionox,vtdr6130`, and the two rear paddles [11][17][83][85]. ROCKNIX's `vtdr6130,rp6` is not a string the mainline driver matches [11]. The gamepad compatible quoted from ROCKNIX's included dtsi is `gamepad,rsinput`. That driver is not in this tree, so the node is not in the DTB [84]. Done when the CI artifact contains those three outputs and the patch header lists the still-open nodes. QEMU does not load this DTB. **Untested on device.**
 
 **P1-5. SD image layout.** A GPT image with an ESP, `\EFI\BOOT\BOOTAA64.EFI`, slot A, slot B, and the DTB. The image contains no ABL ELF. The build does not call fastboot. Done when a host-side test mounts the ESP and checks those paths. **Untested on device.**
 
@@ -392,16 +406,16 @@ Not started until he says so in writing, after a backup/restore procedure has be
 
 ## Open questions
 
-Collected in one place. Each one is unresolved on purpose.
+Collected in one place. An item P1-4 resolved says so and keeps its number.
 
 1. QCS8550 vs QCM8550 vs SM8550-AB on this board [1][2][3][4][8][29].
 2. Prime-core fuse: 3.1872 GHz OPP vs briefs that also say 3.2 and 3.36 GHz [3][4][7].
 3. Which optional ISA features exist on all eight cores (`/proc/cpuinfo`). Blocks final CFLAGS [18][54].
 4. His unit's RAM size, 8 GB or 12 GB [1].
 5. LPDDR5 vs LPDDR5x [1][2].
-6. Panel compatible string and the missing mainline panel node [8][11][17].
+6. Panel compatible string. Resolved for the tree this repo builds: `retroidpocket,rp6-panel` with fallback `visionox,vtdr6130`, on DSI0 [11][83][85]. ROCKNIX's `vtdr6130,rp6` does not bind the mainline driver [17]. The unpatched v7.4-rc6 board file still has no panel node [8]. **Untested on device.**
 7. Touch GPIO 14/15 versus pinctrl on gpio 24/25 [8][9].
-8. Gamepad driver `compatible` behind ROCKNIX's `&gamepad` [12][17].
+8. Gamepad. Resolved as a name: ROCKNIX's included `qcs8550-ayn-common.dtsi` sets `compatible = "gamepad,rsinput"` on `&uart15` [84]. v7.4-rc6 has no such driver [12]. The node is not in the DTB this repo builds. Carrying an out-of-tree driver is still open.
 9. What `qcs8550-retroidpocket-rp6-top-dpad.dts` changes, and which layout his unit is [19].
 10. GMU firmware filename for `adreno-gmu-740.1`, VPU firmware filename, Bluetooth NVM filename, and whether `board-2.bin` knows this board [7][9][32].
 11. License of Retroid's audioreach and UCM repositories [30].
@@ -415,7 +429,7 @@ Collected in one place. Each one is unresolved on purpose.
 19. DX12 feature level on this Adreno 740: FauxVkDB and vkd3d-proton issues vs Holodor's release notes [50][51][52][53].
 20. Where Gentoo currently packages RetroArch. The package URLs checked returned 404.
 21. postmarketOS device page, and Spades Port `PORTING.md`. Not found in this pass.
-22. `qcom,msm-id` / `board-id`. KettleLinux says the RP6 DTS sets them [60]. The `v7.4-rc6` board file that was read does not contain those properties [8]. **Unverified.**
+22. `qcom,msm-id` / `board-id`. The `v7.4-rc6` board file does not set them [8]. Retroid's RP6 dts sets `qcom,msm-id = <603 0x20000>` and `qcom,board-id = <0x1001f 0>` [83]. ROCKNIX sets the same numbers, with 603 written as `0x25b` [17]. KettleLinux's note matches those downstream files [60]. This image does not add the properties. Whether a stock loader needs them when the DTB path is passed in is still open. **Untested on device.**
 
 ## Sources
 
@@ -501,3 +515,8 @@ Retrieved 2026-12-07 unless the title says otherwise.
 78. `grub-editenv(1)`, the Linux tool that edits a GRUB environment block. <https://manpages.debian.org/unstable/grub-common/grub-editenv.1.en.html>
 79. `agetty(8)`, `--autologin`. <https://man7.org/linux/man-pages/man8/agetty.8.html>
 80. OpenRC agetty guide. The OpenRC service that spawns agetty when inittab does not. <https://github.com/OpenRC/openrc/blob/master/agetty-guide.md>
+81. Linux tag `v7.4-rc6`, peeled commit `292ac9b693fa0ccb541abb54c60a8507507ce364`. <https://github.com/torvalds/linux/commit/292ac9b693fa0ccb541abb54c60a8507507ce364>
+82. kernel.org v7.x tarball listing. The newest stable file on 2026-12-07 is `linux-7.3.8`. The `v7.3.8` tag has no `qcs8550-retroidpocket-rp6.dts`. <https://cdn.kernel.org/pub/linux/kernel/v7.x/>
+83. RetroidPocket/linux `retroidpocket/v7.3` at `2209a42da1a891d0d140293f5831c50e4aa9cc61`, `qcs8550-retroidpocket-rp6.dts`. Panel on DSI0, `retroidpocket,rp6-panel`, and the supply phandles. SPDX BSD-3-Clause, copyright Teguh Sobirin. <https://github.com/RetroidPocket/linux/blob/2209a42da1a891d0d140293f5831c50e4aa9cc61/arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts>
+84. ROCKNIX `qcs8550-ayn-common.dtsi` at `caef20a647a3d0d8d3b4fc5b6507a0fa9820858a`. The `&uart15` gamepad node, `compatible = "gamepad,rsinput"`. Included by the Pocket 6 board file. SPDX BSD-3-Clause. <https://github.com/ROCKNIX/distribution/blob/caef20a647a3d0d8d3b4fc5b6507a0fa9820858a/projects/ROCKNIX/devices/SM8550/linux/dts/qcom/qcs8550-ayn-common.dtsi>
+85. Linux v7.4-rc6, Visionox VTDR6130 binding. `retroidpocket,rp6-panel` falls back to `visionox,vtdr6130`. <https://github.com/torvalds/linux/blob/v7.4-rc6/Documentation/devicetree/bindings/display/panel/visionox,vtdr6130.yaml>
