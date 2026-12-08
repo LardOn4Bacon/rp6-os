@@ -8,8 +8,9 @@ on:
 permissions:
   contents: read
 
-# Native arm64, same hosted runner as the binhost. The Pocket 6 DTB is
-# not loaded by qemu-system-aarch64 -M virt. This job does not boot it.
+# Native arm64, same hosted runner as the binhost. virtio-blk, virtio-pci,
+# virtio-mmio, and PL011 are built in. This job does not boot. QEMU virt
+# boots the SD image and does not load the Pocket 6 DTB.
 jobs:
   kernel:
     runs-on: ubuntu-24.04-arm

@@ -6,7 +6,8 @@ a modules tarball, the resolved .config, and a manifest. The work
 directory stays outside the git checkout.
 
 qemu-system-aarch64 -M virt does not load this DTB. This script does
-not run QEMU. Nothing here has been run on the Pocket 6.
+not run QEMU. The SD image boot leaves this DTB out when SMBIOS says
+the machine is QEMU. Nothing here has been run on the Pocket 6.
 
 CONFIG_EXTRA_FIRMWARE is empty. No firmware blob is downloaded or
 packed. The binhost CFLAGS are not exported into the kernel build.
@@ -59,6 +60,13 @@ CONTRACT = {
     "CONFIG_MMC_SDHCI_MSM": "y",
     "CONFIG_EXT4_FS": "y",
     "CONFIG_VFAT_FS": "y",
+    "CONFIG_PCI": "y",
+    "CONFIG_PCI_HOST_GENERIC": "y",
+    "CONFIG_VIRTIO_BLK": "y",
+    "CONFIG_VIRTIO_PCI": "y",
+    "CONFIG_VIRTIO_MMIO": "y",
+    "CONFIG_SERIAL_AMBA_PL011": "y",
+    "CONFIG_SERIAL_AMBA_PL011_CONSOLE": "y",
     "CONFIG_NLS_CODEPAGE_437": "y",
     "CONFIG_NLS_ISO8859_1": "y",
     "CONFIG_DRM": "m",
@@ -490,6 +498,7 @@ def build(work: Path) -> None:
         ("panel_fallback", "visionox,vtdr6130"),
         ("extra_firmware", "empty"),
         ("qemu_dtb", "not-loaded"),
+        ("virt_drivers", "virtio-blk-pci-mmio-pl011-builtin"),
         ("device_test", "not-run"),
     ]
     for index, (name, origin) in enumerate(PATCH_ORIGINS, 1):
@@ -497,7 +506,12 @@ def build(work: Path) -> None:
         rows.append((f"patch_{index}_origin", origin))
     manifest = "".join(f"{key}={value}\n" for key, value in rows)
     (out / "kernel-manifest.txt").write_text(manifest, encoding="utf-8")
-    print("QEMU virt does not load qcs8550-retroidpocket-rp6.dtb. This build does not run qemu-system-aarch64.", flush=True)
+    print(
+        "QEMU virt does not load qcs8550-retroidpocket-rp6.dtb. "
+        "This build does not run qemu-system-aarch64. "
+        "The SD image boot leaves this DTB out when SMBIOS says QEMU.",
+        flush=True,
+    )
     print("RP6_KERNEL_BEGIN", flush=True)
     for key, value in rows:
         print(f"RP6_{key.upper()}={value}", flush=True)
@@ -526,6 +540,17 @@ def self_test() -> None:
         die("fragment does not keep EXTRA_FIRMWARE empty")
     if ".mbn" in fragment or ".fw" in fragment:
         die("fragment names a firmware blob")
+    for pinned in (
+        "CONFIG_VIRTIO_BLK=y",
+        "CONFIG_VIRTIO_PCI=y",
+        "CONFIG_VIRTIO_MMIO=y",
+        "CONFIG_SERIAL_AMBA_PL011=y",
+        "CONFIG_SERIAL_AMBA_PL011_CONSOLE=y",
+        "CONFIG_PCI_HOST_GENERIC=y",
+        "CONFIG_EXT4_FS=y",
+    ):
+        if pinned not in fragment:
+            die(f"fragment does not pin {pinned}")
     sample = "# CONFIG_EFI_ZBOOT is not set\nCONFIG_EFI=y\n"
     parsed = parse_kconfig(sample)
     assert parsed["CONFIG_EFI_ZBOOT"] == "n"

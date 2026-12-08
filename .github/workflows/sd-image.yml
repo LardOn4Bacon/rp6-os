@@ -11,7 +11,9 @@ permissions:
 
 # Native arm64 so the stage's grub-mkimage runs without qemu-user.
 # The stage root and the kernel come from their own workflows; this job
-# downloads those artifacts. It does not boot the image. QEMU is P1-7.
+# downloads those artifacts. qemu-boot then boots that image in
+# qemu-system-aarch64 -M virt. KVM is used when /dev/kvm works; the
+# GitHub arm64 runner otherwise uses TCG.
 jobs:
   sd-image:
     runs-on: ubuntu-24.04-arm
@@ -65,3 +67,37 @@ jobs:
             ${{ runner.temp }}/rp6-os-sd-image/out/sd-image-manifest.txt
           if-no-files-found: error
           compression-level: 0
+
+  qemu-boot:
+    needs: sd-image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Relative links and blob guard
+        run: python3 scripts/check_repo.py
+
+      - name: QEMU and AAVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 zstd
+
+      - name: Download the SD image
+        uses: actions/download-artifact@v4
+        with:
+          name: sd-image-gpt
+          path: ${{ runner.temp }}/rp6-os-qemu/in
+
+      - name: Boot slot A and slot B
+        env:
+          WORK_DIR: ${{ runner.temp }}/rp6-os-qemu
+        run: python3 scripts/qemu_boot.py "${WORK_DIR}/in/rp6-os-sd.img.zst"
+
+      - name: Upload serial logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-serial
+          path: ${{ runner.temp }}/rp6-os-qemu/out/
+          if-no-files-found: ignore
