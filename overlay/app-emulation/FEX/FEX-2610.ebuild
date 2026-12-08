@@ -86,6 +86,12 @@ src_configure() {
 		-DBUILD_FEXCONFIG=False
 		-DBUILD_THUNKS=False
 		-DENABLE_CLANG_THUNKS=False
+		# The release tarball is not a git checkout. "detect" runs
+		# git rev-parse, fails, and leaves GIT_HASH=Unknown, which the
+		# header generator emits as illegal hex (0xUn, 0xkn, ...).
+		# 14c92681 is the commit tag FEX-2610 points at.
+		-DOVERRIDE_VERSION=FEX-2610
+		-DOVERRIDE_HASH=14c92681f4d62cf84d901460e0358de09c8847a7
 	)
 	cmake_src_configure
 }
