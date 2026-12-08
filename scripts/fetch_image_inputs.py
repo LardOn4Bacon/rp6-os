@@ -517,6 +517,13 @@ def format_summary(lines: list[tuple[str, str]]) -> str:
     )
 
 
+def inputs_env_text(provenance: list[tuple[str, str]], rootfs: str, kernel_dir: str) -> str:
+    """Uppercase keys. build_sd_image.load_inputs matches INPUT_SHA, not input_sha."""
+    rows = [(key.upper(), value) for key, value in provenance]
+    rows.extend([("ROOTFS", rootfs), ("KERNEL_DIR", kernel_dir)])
+    return "".join(f"{key}={value}\n" for key, value in rows)
+
+
 def write_job_summary(text: str) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     if not path:
@@ -551,13 +558,7 @@ def fetch(work: Path) -> None:
         if not (kernel_dir / name).is_file():
             die(f"kernel artifact has no {name}")
     lines = provenance_lines(sha, stage_run, stage_why, kernel_run, kernel_why)
-    lines.extend(
-        [
-            ("ROOTFS", str(rootfs)),
-            ("KERNEL_DIR", str(kernel_dir)),
-        ]
-    )
-    text = "".join(f"{key}={value}\n" for key, value in lines)
+    text = inputs_env_text(lines, str(rootfs), str(kernel_dir))
     (work / "inputs.env").write_text(text, encoding="utf-8")
     summary = format_summary(provenance_lines(sha, stage_run, stage_why, kernel_run, kernel_why))
     write_job_summary(summary)
@@ -687,6 +688,19 @@ def self_test() -> None:
     reused = format_summary(provenance_lines("new", old, "reuse-unchanged", fresh, "same-sha"))
     if "reuse-unchanged" not in reused or "explicit reuse" not in reused or "sha old" not in reused:
         die(f"reuse summary was not explicit\n{reused}")
+    env_text = inputs_env_text(lines, "/tmp/r", "/tmp/k")
+    found: dict[str, str] = {}
+    for raw in env_text.splitlines():
+        key, value = raw.split("=", 1)
+        found[key] = value
+    from build_sd_image import PROVENANCE, check_provenance  # noqa: E402
+
+    missing = [key for key in PROVENANCE if key not in found]
+    if missing:
+        die(f"inputs.env keys do not match the image manifest reader: {missing}")
+    check_provenance(found)
+    if found["ROOTFS"] != "/tmp/r" or found["KERNEL_DIR"] != "/tmp/k" or found["INPUT_SHA"] != "new":
+        die(f"inputs.env dropped a path or the target sha\n{env_text}")
     print("self-test ok", flush=True)
 
 
