@@ -16,7 +16,7 @@ A public document named Spades Port `PORTING.md` was not found while writing PLA
 
 `overlay/gui-wm/gamescope` is Gentoo's `gamescope-3.17.1.ebuild` (GPL-2, copyright Gentoo Authors) with `~arm64` added. The patches under `files/` are Gentoo's, written by James Le Cuirot, so the release tarball builds without git submodules. Upstream is ValveSoftware/gamescope, BSD-2.
 
-`overlay/app-emulation/FEX` follows the Asahi overlay's FEX-2610 ebuild (GPL-2, Asahi overlay authors), including the vendored commit ids for rpmalloc, jemalloc, cpp-optparse, and unordered_dense. Upstream is FEX-Emu/FEX, MIT. Thunks are not built. The x86-64 rootfs is fetched from `https://rootfs.fex-emu.gg/RootFS_links.json` and is not committed.
+`overlay/app-emulation/FEX` follows the Asahi overlay's FEX-2610 ebuild (GPL-2, Asahi overlay authors), including the vendored commit ids for rpmalloc, jemalloc, cpp-optparse, and unordered_dense. The ioctl emulator also needs `FEX-Emu/drm-headers` at `3e498369`, the submodule pin of tag FEX-2610. Those headers are MIT UAPI copies. Upstream FEX is MIT. Thunks are not built. The x86-64 rootfs is fetched from `https://rootfs.fex-emu.gg/RootFS_links.json` and is not committed.
 
 `overlay/media-libs/swiftshader` is Google's SwiftShader, Apache-2.0, commit `391ec386e00f0918de2aff8841419bda24cdbf71`. The build uses the in-tree Subzero backend. It is the Vulkan ICD for the QEMU headless session only. The handheld ICD is Mesa Turnip.
 

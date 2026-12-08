@@ -20,12 +20,17 @@ RPMALLOC_HASH="09142d726429416bfa7b459151515fe3ab7622dd"
 JEMALLOC_GLIBC_HASH="8436195ad5e1bc347d9b39743af3d29abee59f06"
 CPP_OPTPARSE_HASH="9f94388a339fcbb0bc95c17768eb786c85988f6e"
 UNORDERED_DENSE_HASH="3234af2c03549bc85656bfd3a86993bf1cd8aef1"
+# Submodule External/drm-headers at tag FEX-2610. The release tarball omits it.
+# These are the MIT UAPI headers the ioctl emulator includes as fex-drm/*.h.
+# System libdrm 2.4.134 does not ship several of them (asahi, nova, panthor, pvr, xe).
+DRM_HEADERS_HASH="3e49836995c1dcb3df709440ad2f270b569c6a5f"
 
 SRC_URI="
 	https://github.com/FEX-Emu/rpmalloc/archive/${RPMALLOC_HASH}.tar.gz -> rpmalloc-${RPMALLOC_HASH}.tar.gz
 	https://github.com/FEX-Emu/jemalloc/archive/${JEMALLOC_GLIBC_HASH}.tar.gz -> jemalloc-glibc-${JEMALLOC_GLIBC_HASH}.tar.gz
 	https://github.com/Sonicadvance1/cpp-optparse/archive/${CPP_OPTPARSE_HASH}.tar.gz -> cpp-optparse-${CPP_OPTPARSE_HASH}.tar.gz
 	https://github.com/martinus/unordered_dense/archive/${UNORDERED_DENSE_HASH}.tar.gz -> unordered_dense-${UNORDERED_DENSE_HASH}.tar.gz
+	https://github.com/FEX-Emu/drm-headers/archive/${DRM_HEADERS_HASH}.tar.gz -> drm-headers-${DRM_HEADERS_HASH}.tar.gz
 	https://github.com/FEX-Emu/${PN}/archive/refs/tags/${P}.tar.gz
 "
 
@@ -56,6 +61,7 @@ src_unpack() {
 		[rpmalloc]="rpmalloc-${RPMALLOC_HASH}"
 		[jemalloc_glibc]="jemalloc-${JEMALLOC_GLIBC_HASH}"
 		[unordered_dense]="unordered_dense-${UNORDERED_DENSE_HASH}"
+		[drm-headers]="drm-headers-${DRM_HEADERS_HASH}"
 	)
 	local dep
 	# GitHub's tag archive omits empty submodule directories.
