@@ -11,12 +11,13 @@ What is checked:
 - Partition names are not Android internal-storage names.
 - ESP has \\EFI\\BOOT\\BOOTAA64.EFI (PE machine 0xAA64, not ELF, GRUB
   marker), grub.cfg, a 1024-byte grubenv, per-slot Image and DTB.
-- grub.cfg is the rendered boot/grub.cfg.in. It uses devicetree and
-  does not pass dtb=.
+- grub.cfg is the rendered boot/grub.cfg.in. It uses devicetree for
+  the board and does not pass dtb=. Manufacturer QEMU skips that DTB.
 - Both roots contain the OpenRC stage: aarch64 /usr/bin/init (sysvinit),
   aarch64 /usr/bin/openrc, inittab mentioning openrc, no systemd pid 1,
-  a -rp6os modules tree, and grub-editenv. Slot B matches slot A except
-  fstab's root PARTUUID and /etc/rp6-os-slot.
+  a -rp6os modules tree, grub-editenv, and the rp6-ready service in
+  the default runlevel. Slot B matches slot A except fstab's root
+  PARTUUID and /etc/rp6-os-slot.
 - File names across the image have no firmware suffix and no ABL or
   fastboot name. The ESP, /etc, and /boot are scanned for the words
   fastboot, abl_a, and abl_b. OpenRC's fsck script, the root remount
@@ -48,6 +49,7 @@ from sd_layout import (  # noqa: E402
     PAYLOAD_NEEDLES,
     PANEL_COMPATIBLE,
     PE_MACHINE_ARM64,
+    REPO,
     LayoutError,
     assert_partition_table,
     bad_filename,
@@ -98,18 +100,34 @@ def blkid_tag(device: str, tag: str) -> str:
     return proc.stdout.strip()
 
 
+def partition_nodes_ready(paths: list[Path]) -> bool:
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return False
+        os.close(fd)
+    return True
+
+
 def wait_partitions(device: str, count: int) -> list[str]:
+    # losetup --partscan races udev. A node can show up in /dev and
+    # disappear before mount opens it.
     name = Path(device).name
-    for _ in range(50):
+    if shutil.which("udevadm"):
+        subprocess.run(
+            ["udevadm", "settle", f"--exit-if-exists={device}p1", "--timeout=10"],
+            check=False,
+        )
+    for attempt in range(100):
         found = sorted(Path("/dev").glob(name + "p*"), key=lambda path: int(path.name.split("p")[-1]))
-        if len(found) >= count:
-            return [str(path) for path in found[:count]]
+        chosen = found[:count]
+        if len(chosen) == count and partition_nodes_ready(chosen):
+            return [str(path) for path in chosen]
+        if attempt in {20, 50, 80}:
+            subprocess.run(["partx", "-u", device], check=False)
         time.sleep(0.1)
-    subprocess.run(["partx", "-u", device], check=False)
-    found = sorted(Path("/dev").glob(name + "p*"), key=lambda path: int(path.name.split("p")[-1]))
-    if len(found) < count:
-        die(f"{device} exposed {len(found)} partitions, want {count}")
-    return [str(path) for path in found[:count]]
+    die(f"{device} did not expose {count} openable partitions")
 
 
 def find_ci(root: Path, parts: list[str]) -> Path:
@@ -279,6 +297,18 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
     for needle in CONTENT_NEEDLES:
         if needle.decode("ascii") in fstab.casefold():
             die(f"{slot_name} fstab contains {needle.decode('ascii')}")
+    ready = slot / "etc" / "init.d" / "rp6-ready"
+    if not ready.is_file():
+        die(f"{slot_name} has no rp6-ready service")
+    if ready.read_bytes() != (REPO / "boot" / "rp6-ready.initd").read_bytes():
+        die(f"{slot_name} rp6-ready does not match boot/rp6-ready.initd")
+    if not os.access(ready, os.X_OK):
+        die(f"{slot_name} rp6-ready is not executable")
+    link = slot / "etc" / "runlevels" / "default" / "rp6-ready"
+    if not link.is_symlink():
+        die(f"{slot_name} rp6-ready is not in the default runlevel")
+    if os.readlink(link) != "/etc/init.d/rp6-ready":
+        die(f"{slot_name} rp6-ready symlink is {os.readlink(link)}")
     modroot = slot / "usr" / "lib" / "modules"
     if not modroot.is_dir():
         die(f"{slot_name} has no usr/lib/modules")
@@ -391,6 +421,8 @@ def check_image(image: Path, layout: dict[str, str]) -> None:
         moddir = find_ci(boot, ["arm64-efi"])
         find_ci(moddir, ["fdt.mod"])
         find_ci(moddir, ["linux.mod"])
+        find_ci(moddir, ["smbios.mod"])
+        find_ci(moddir, ["echo.mod"])
         openrc_a = check_root(slot_a, layout, layout["ROOT_A_PARTUUID"], "a")
         openrc_b = check_root(slot_b, layout, layout["ROOT_B_PARTUUID"], "b")
         if openrc_a != openrc_b:
@@ -438,7 +470,10 @@ def check_image(image: Path, layout: dict[str, str]) -> None:
         shutil.rmtree(scratch, ignore_errors=True)
     print(r"ESP \EFI\BOOT\BOOTAA64.EFI", flush=True)
     print("RP6_SD_IMAGE_CHECK=pass", flush=True)
-    print("QEMU boot is P1-7. This check does not boot the image. Untested on device.", flush=True)
+    print(
+        "QEMU boot is scripts/qemu_boot.py. This check does not boot the image. Untested on device.",
+        flush=True,
+    )
 
 
 def materialize(image: Path) -> tuple[Path, Path | None]:
@@ -463,6 +498,8 @@ def self_test() -> None:
     commands = "\n".join(line.strip() for line in cfg.splitlines() if line.strip() and not line.strip().startswith("#"))
     if "devicetree $slot_dtb" not in commands or re.search(r"(^|\s)dtb=", commands):
         die("template check drifted")
+    if 'if [ "$machine_vendor" = "QEMU" ]; then' not in commands:
+        die("template check lost the virt branch")
     if bad_filename("lib/firmware/abl_a.mbn") is None:
         die("filename scan missed an ABL name")
     if bad_filename("usr/bin/openrc") is not None:

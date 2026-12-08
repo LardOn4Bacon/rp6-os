@@ -25,9 +25,11 @@ Layout, from build/sd-image.env:
   in PLATFORM.md. Sizing it for a library would dominate the artifact.
   Growing it is a later write on this card.
 
-The boot entry passes the DTB with GRUB's devicetree command. See
-boot/grub.cfg.in. The stock Pocket 6 UEFI menu is unverified. QEMU boot
-is P1-7. Nothing here has been run on the Pocket 6.
+The boot entry passes the board DTB with GRUB's devicetree command,
+except when SMBIOS type 1 manufacturer is QEMU. See boot/grub.cfg.in.
+The stock Pocket 6 UEFI menu is unverified. This script does not launch
+QEMU. scripts/qemu_boot.py boots the image. Nothing here has been run
+on the Pocket 6.
 
 Outputs stay in $WORK_DIR (default /tmp/rp6-os-sd-image), outside the
 git checkout.
@@ -603,6 +605,32 @@ def rsync_root(src: Path, dest: Path) -> str:
     return "no-xattrs"
 
 
+def install_ready_service(root: Path) -> None:
+    """OpenRC default-runlevel service that prints RP6OS_READY.
+
+    Both slots are copied from this tree, so the service lands in A and
+    B. It reads /etc/rp6-os-slot at boot. That file is written per slot
+    after the copy.
+    """
+    blob = (REPO / "boot" / "rp6-ready.initd").read_bytes()
+    text = blob.decode("utf-8")
+    if "RP6OS_READY" not in text or "linux,dummy-virt" not in text:
+        die("boot/rp6-ready.initd is missing the marker or the virt check")
+    if text.find("poweroff") < text.find("RP6OS_READY"):
+        die("ready marker is printed after poweroff")
+    init_dir = root / "etc" / "init.d"
+    runlevel = root / "etc" / "runlevels" / "default"
+    if not init_dir.is_dir() or not runlevel.is_dir():
+        die("stage has no OpenRC default runlevel")
+    dest = init_dir / "rp6-ready"
+    dest.write_bytes(blob)
+    dest.chmod(0o755)
+    link = runlevel / "rp6-ready"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to("/etc/init.d/rp6-ready")
+
+
 def fstab_text(root_partuuid: str, layout: dict[str, str]) -> str:
     rows = [
         f"PARTUUID={root_partuuid}  /  ext4  defaults  0  1",
@@ -613,18 +641,34 @@ def fstab_text(root_partuuid: str, layout: dict[str, str]) -> str:
     return "\n".join(rows)
 
 
+def partition_nodes_ready(paths: list[Path]) -> bool:
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return False
+        os.close(fd)
+    return True
+
+
 def wait_partitions(device: str, count: int) -> list[str]:
+    # losetup --partscan races udev. A node can show up in /dev and
+    # disappear before mkfs opens it.
     name = Path(device).name
-    for _ in range(50):
+    if shutil.which("udevadm"):
+        subprocess.run(
+            ["udevadm", "settle", f"--exit-if-exists={device}p1", "--timeout=10"],
+            check=False,
+        )
+    for attempt in range(100):
         found = sorted(Path("/dev").glob(name + "p*"), key=lambda path: int(path.name.split("p")[-1]))
-        if len(found) >= count:
-            return [str(path) for path in found[:count]]
+        chosen = found[:count]
+        if len(chosen) == count and partition_nodes_ready(chosen):
+            return [str(path) for path in chosen]
+        if attempt in {20, 50, 80}:
+            subprocess.run(["partx", "-u", device], check=False)
         time.sleep(0.1)
-    subprocess.run(["partx", "-u", device], check=False)
-    found = sorted(Path("/dev").glob(name + "p*"), key=lambda path: int(path.name.split("p")[-1]))
-    if len(found) < count:
-        die(f"{device} exposed {len(found)} partitions, want {count}")
-    return [str(path) for path in found[:count]]
+    die(f"{device} did not expose {count} openable partitions")
 
 
 def free_bytes(path: Path) -> int:
@@ -783,6 +827,7 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         mounts.append(data)
         print("disk before copy", flush=True)
         run(["df", "-h", str(work)])
+        install_ready_service(root)
         print("copy root slot A", flush=True)
         xattrs = rsync_root(root, slot_a)
         print("copy root slot B", flush=True)
@@ -901,10 +946,12 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         ("kernel_placement", "per-slot-on-esp"),
         ("slot_b", "same-rootfs-and-modules"),
         ("data_partition", "placeholder-256MiB"),
-        ("dtb_method", "grub-devicetree"),
+        ("dtb_method", "board-devicetree-unless-smbios-qemu"),
         ("kernel_cmdline_dtb", "absent"),
+        ("qemu_console", "ttyAMA0"),
+        ("ready_service", "rp6-ready"),
         ("stock_uefi_menu", "unverified"),
-        ("qemu", "not-run"),
+        ("qemu", "qemu-boot-job"),
         ("device_test", "not-run"),
         ("stage_run", inputs.get("STAGE_RUN", "")),
         ("kernel_run", inputs.get("KERNEL_RUN", "")),
@@ -914,7 +961,11 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
     print("RP6_SD_IMAGE_BEGIN", flush=True)
     print(text, end="", flush=True)
     print("RP6_SD_IMAGE_END", flush=True)
-    print("QEMU boot is P1-7. This build does not boot the image. Untested on device.", flush=True)
+    print(
+        "QEMU boot is scripts/qemu_boot.py in the qemu-boot job. "
+        "This build does not boot the image. Untested on device.",
+        flush=True,
+    )
     # The script re-execs through sudo. Later workflow steps run as the
     # runner user and cannot delete files in a root-owned directory.
     uid = os.environ.get("SUDO_UID")
@@ -950,9 +1001,20 @@ def self_test() -> None:
         "linux $slot_linux root=PARTUUID=$slot_uuid rootfstype=ext4 rootwait",
         "/slot-a/Image",
         "/slot-b/" + layout["DTB_NAME"],
+        "smbios --type 1 --get-string 4 --set machine_vendor",
+        'if [ "$machine_vendor" = "QEMU" ]; then',
+        "set rp6_dtb=board",
+        "console=ttyAMA0",
+        'echo "RP6_GRUB vendor=$machine_vendor path=$rp6_dtb slot=$boot_slot"',
     ):
         if snippet not in cfg:
             die(f"rendered grub.cfg is missing {snippet}")
+    branches = cfg.split('if [ "$rp6_dtb" = "firmware" ]; then', 1)[-1]
+    virt_branch, device_branch = branches.split("else", 1)
+    if "devicetree" in virt_branch or "console=ttyAMA0" not in virt_branch:
+        die("virt branch does not keep the firmware DTB and the PL011 console")
+    if "devicetree $slot_dtb" not in device_branch or "console=" in device_branch.split("devicetree", 1)[0]:
+        die("device branch does not load the board DTB with an unset console")
     commands = "\n".join(line.strip() for line in cfg.splitlines() if line.strip() and not line.strip().startswith("#"))
     if re.search(r"(^|\s)dtb=", commands) or "fastboot" in commands.casefold():
         die("rendered grub.cfg commands carry dtb= or fastboot")
@@ -987,9 +1049,18 @@ def self_test() -> None:
     dtb = b"\xd0\x0d\xfe\xed" + b"\0" * 80 + PANEL_COMPATIBLE
     if not dtb_ok(dtb):
         die("DTB check rejected a synthetic FDT")
+    ready = (REPO / "boot" / "rp6-ready.initd").read_text(encoding="utf-8")
+    if "RP6OS_READY" not in ready or "linux,dummy-virt" not in ready:
+        die("ready service drifted")
+    if ready.find("poweroff") < ready.find("RP6OS_READY"):
+        die("ready service powers off before the marker")
+    if "fastboot" in ready.casefold():
+        die("ready service names fastboot")
     workflow = (REPO / ".github" / "workflows" / "sd-image.yml").read_text(encoding="utf-8")
     if "fastboot" in workflow.casefold():
         die("sd-image workflow names fastboot")
+    if "qemu-boot:" not in workflow or "scripts/qemu_boot.py" not in workflow:
+        die("sd-image workflow does not boot the image")
     print("self-test ok", flush=True)
 
 

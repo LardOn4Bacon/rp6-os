@@ -2,21 +2,38 @@
 # and this file is \EFI\BOOT\grub.cfg. The prefix embedded in the binary
 # is /EFI/BOOT.
 #
-# DTB handoff is the devicetree command, issued after linux and before
-# boot. GRUB 2.14's fdt module (grub-core/loader/efi/fdt.c) stores that
-# blob. The arm64 linux loader's finalize_params_linux then calls
-# grub_fdt_install, which InstallConfigurationTable's the EFI
-# device-tree GUID, and only then StartImage's the kernel EFI stub.
-# Linux v7.4-rc6 Documentation/admin-guide/efi-stub.rst says that
-# configuration table is the normal path. The stub's dtb= parameter
-# overrides the table, drops firmware runtime data, and is documented
-# as a debug tool and a last resort. It also wants an absolute EFI path
-# with backslashes, like initrd=. This file does not put dtb= on the
-# kernel command line. CONFIG_EFI_ARMSTUB_DTB_LOADER is enabled in the
-# kernel, so that last resort is compiled in. It is unused here.
+# Two machines use this one file. The device path is the default.
+#
+# Pocket 6. SMBIOS is missing, or the type 1 manufacturer is not QEMU.
+# GRUB loads the slot Image and then the slot's board DTB with the
+# devicetree command, after linux and before boot. GRUB 2.14's fdt
+# module (grub-core/loader/efi/fdt.c) stores that blob. The arm64 linux
+# loader's finalize_params_linux then calls grub_fdt_install, which
+# InstallConfigurationTable's the EFI device-tree GUID, and only then
+# StartImage's the kernel EFI stub. Linux v7.4-rc6
+# Documentation/admin-guide/efi-stub.rst says that configuration table
+# is the normal path. The stub's dtb= parameter overrides the table,
+# drops firmware runtime data, and is documented as a debug tool and a
+# last resort. It also wants an absolute EFI path with backslashes,
+# like initrd=. This file does not put dtb= on the kernel command line.
+# CONFIG_EFI_ARMSTUB_DTB_LOADER is enabled in the kernel, so that last
+# resort is compiled in. It is unused here. console= is also unset:
+# the board DTB's stdout-path selects the GENI UART.
+#
+# QEMU virt, for the CI boot. AAVMF publishes SMBIOS, and the runner
+# passes -smbios type=1,manufacturer=QEMU so the string does not depend
+# on a QEMU default. The firmware has already installed QEMU's own
+# devicetree. The devicetree command would replace that table with the
+# Pocket 6 DTB, and virtio and PL011 would not probe. This branch does
+# not load the slot DTB. It adds console=ttyAMA0, the PL011 in QEMU's
+# devicetree. The kernel file is the same Image. There is no second
+# kernel and no virt DTB stored on the ESP.
+#
+# A failed smbios command leaves machine_vendor=unknown, which keeps
+# the device path. The Pocket 6 firmware is not manufacturer QEMU.
 #
 # Whether the stock Pocket 6 Volume Down menu chainloads this ESP is
-# unverified. This file does not name an internal-storage partition.
+# unverified.
 #
 # boot_counter counts boots of boot_slot. At 3 the next boot selects
 # the other slot and clears the counter. GRUB script has no arithmetic,
@@ -25,6 +42,8 @@
 
 search --no-floppy --file --set=root /EFI/BOOT/BOOTAA64.EFI
 set prefix=($root)/EFI/BOOT
+insmod smbios
+insmod echo
 
 if [ -f /EFI/BOOT/grubenv ]; then
   load_env -f /EFI/BOOT/grubenv
@@ -66,6 +85,19 @@ else
   set slot_uuid=@ROOT_A_PARTUUID@
 fi
 
-linux $slot_linux root=PARTUUID=$slot_uuid rootfstype=ext4 rootwait
-devicetree $slot_dtb
+# Device path is the default. Only manufacturer QEMU skips the board DTB.
+set rp6_dtb=board
+set machine_vendor=unknown
+smbios --type 1 --get-string 4 --set machine_vendor
+if [ "$machine_vendor" = "QEMU" ]; then
+  set rp6_dtb=firmware
+fi
+echo "RP6_GRUB vendor=$machine_vendor path=$rp6_dtb slot=$boot_slot"
+
+if [ "$rp6_dtb" = "firmware" ]; then
+  linux $slot_linux root=PARTUUID=$slot_uuid rootfstype=ext4 rootwait console=ttyAMA0
+else
+  linux $slot_linux root=PARTUUID=$slot_uuid rootfstype=ext4 rootwait
+  devicetree $slot_dtb
+fi
 boot
