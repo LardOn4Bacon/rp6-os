@@ -323,9 +323,9 @@ def emerge_binpkgs(work: Path) -> Path:
         found = list((root / "usr" / "bin").glob("FEX*"))
         if not found:
             die("emerge -G did not install FEX")
-    icd = root / "usr" / "share" / "vulkan" / "icd.d" / "vk_swiftshader_icd.json"
-    if not icd.is_file():
-        die("emerge -G did not install the SwiftShader ICD")
+    icds = list((root / "usr" / "share" / "vulkan" / "icd.d").glob("lvp_icd*.json"))
+    if not icds:
+        die("emerge -G did not install the lavapipe ICD")
     return root
 
 

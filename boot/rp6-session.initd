@@ -35,16 +35,15 @@ start() {
 		return 0
 	fi
 	printf 'RP6OS_SESSION_START\n' >/dev/console
-	# gamer writes the session log and the nested client writes
-	# RP6OS_SESSION_UP. /dev/console is mode 600, so those opens fail
-	# and the service exits before gamescope runs.
-	chmod a+rw /dev/console 2>/dev/null || true
 	if [ -x /etc/init.d/elogind ]; then
 		rc-service elogind start
 	fi
 	# QEMU virt's serial console is ttyAMA0. tty1 exists and is a char
 	# device, but -display none gives agetty nothing to log in on.
+	# /dev/console is mode 600. Only this virt path opens it for gamer.
+	# The device login uses agetty and does not change that mode.
 	if rp6_qemu_virt; then
+		chmod a+rw /dev/console 2>/dev/null || true
 		printf 'RP6OS_SESSION_QEMU_SU\n' >/dev/console
 		su - gamer -c /usr/libexec/rp6-session-user
 		return $?

@@ -13,8 +13,9 @@
 # Big Picture.
 #
 # QEMU virt: gamescope --backend headless for a few seconds. No Steam download.
-# SwiftShader is the only ICD on this path. Turnip is not installed as the
-# QEMU ICD; freedreno has no Adreno here. VK_DRIVER_FILES hides every other ICD.
+# The ICD is lavapipe from a test-only Mesa. Turnip is not installed in
+# that root. VK_DRIVER_FILES hides every other ICD. The device image does
+# not install lavapipe.
 
 set -u
 
@@ -37,13 +38,13 @@ fi
 
 if [ "$qemu" -eq 1 ]; then
 	icd=""
-	for candidate in /usr/share/vulkan/icd.d/vk_swiftshader_icd.json; do
+	for candidate in /usr/share/vulkan/icd.d/lvp_icd.*.json; do
 		if [ -f "$candidate" ]; then
 			icd=$candidate
 		fi
 	done
 	if [ -z "$icd" ]; then
-		log "RP6OS_SESSION_FAIL reason=no-swiftshader-icd"
+		log "RP6OS_SESSION_FAIL reason=no-lavapipe-icd"
 		exit 1
 	fi
 	export VK_DRIVER_FILES="$icd"

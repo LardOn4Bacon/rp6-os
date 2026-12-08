@@ -108,14 +108,13 @@ def atoms(pins: dict[str, str]) -> list[str]:
         pins["PAMBASE_ATOM"],
         pins["GAMESCOPE_ATOM"],
         pins["FEX_ATOM"],
-        pins["SWIFTSHADER_ATOM"],
     ]
 
 
 def ensure_root() -> None:
     if os.geteuid() == 0:
         return
-    kept = "WORK_DIR,BINHOST_DIR,RP6_ALLOW_QEMU,RP6_BINHOST_ATOMS,ROOTFS"
+    kept = "WORK_DIR,BINHOST_DIR,RP6_ALLOW_QEMU,RP6_BINHOST_ATOMS,ROOTFS,QEMU_LAVAPIPE_DIR"
     os.execvp(
         "sudo",
         ["sudo", f"--preserve-env={kept}", sys.executable, *sys.argv],
@@ -621,6 +620,80 @@ def host_arch_is_arm64() -> bool:
     return platform.machine() in {"aarch64", "arm64"}
 
 
+def lavapipe_mesa_use(pins: dict[str, str]) -> str:
+    """Mesa flags for the QEMU-only lavapipe driver.
+
+    The device pin stays ``-llvm`` and ``video_cards_freedreno``. This
+    string is written only into the test build's package.use and is
+    published in a separate binhost.
+    """
+    flags = pins["MESA_USE"].replace("-llvm", "llvm")
+    return flags + " video_cards_lavapipe -video_cards_freedreno"
+
+
+def publish_qemu_lavapipe(root: Path, out: Path, log: Path, pins: dict[str, str]) -> None:
+    """Build lavapipe Mesa into a binhost that is not the device one.
+
+    Gentoo's llvm:22 binpkg supplies LLVM. This job compiles only Mesa.
+    The device binhost directory has already been copied aside, and
+    PKGDIR for this emerge is a different directory.
+    """
+    use = root / "etc/portage/package.use/rp6-os"
+    rewritten = []
+    for line in use.read_text(encoding="utf-8").splitlines():
+        if line.startswith("media-libs/mesa "):
+            rewritten.append("media-libs/mesa " + lavapipe_mesa_use(pins))
+        else:
+            rewritten.append(line)
+    use.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+    pkgdir = "/var/cache/binpkgs-qemu"
+    code = stream_chroot(
+        root,
+        "PKGDIR="
+        + pkgdir
+        + " NOCOLOR=1 emerge --buildpkg --oneshot --getbinpkg --ask=n --autounmask=n "
+        + pins["MESA_ATOM"],
+        log,
+    )
+    if code != 0:
+        die("qemu lavapipe mesa build failed")
+    host_pkg = root / pkgdir.lstrip("/")
+    for cpv in sorted(vdb_counters(root)):
+        if not cpv.startswith("llvm-core/"):
+            continue
+        if cached_gentoo_gpkg(root, cpv) is None:
+            die(f"lavapipe's {cpv} has no Gentoo gpkg to republish")
+        src = cached_gentoo_gpkg(root, cpv)
+        assert src is not None
+        rel = src.relative_to(root / "var/cache/binhost/gentoo")
+        dest = host_pkg / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        os.chmod(dest, 0o644)
+    code = stream_chroot(root, "PKGDIR=" + pkgdir + " emaint --fix binhost", log)
+    if code != 0:
+        die("emaint failed for the qemu lavapipe binhost")
+    index = (host_pkg / "Packages").read_text(encoding="utf-8")
+    mesa_cpv = cpv_of(pins["MESA_ATOM"])
+    if not any(atom_matches(pins["MESA_ATOM"], cpv) for cpv in cpvs(index)):
+        die("qemu lavapipe binhost has no mesa")
+    mesa_use = ""
+    for cpv in cpvs(index):
+        if atom_matches(pins["MESA_ATOM"], cpv):
+            mesa_use = use_for(index, cpv)
+    tokens = mesa_use.split()
+    if "video_cards_lavapipe" not in tokens or "video_cards_freedreno" in tokens:
+        die(f"qemu mesa USE is not lavapipe-only: {mesa_use}")
+    if not any(cpv.startswith("llvm-core/llvm-") for cpv in cpvs(index)):
+        die("qemu lavapipe binhost has no llvm")
+    device_index = (out / "binhost" / "Packages").read_text(encoding="utf-8")
+    if "lavapipe" in device_index:
+        die("lavapipe leaked into the device binhost")
+    dest = out / "qemu-lavapipe"
+    shutil.copytree(host_pkg, dest, ignore=shutil.ignore_patterns("*.lock", "tmp"))
+    print("RP6_QEMU_LAVAPIPE_OK", flush=True)
+
+
 def build() -> None:
     pins = load_env(ENV_PATH)
     work = work_dir()
@@ -693,6 +766,7 @@ def build() -> None:
             rows.append((f"cpv_{cpv}", use))
         text = "".join(f"{key}={value}\n" for key, value in rows)
         (out / "manifest.txt").write_text(text, encoding="utf-8")
+        publish_qemu_lavapipe(root, out, log, pins)
         make_world_readable(out)
         make_world_readable(rootfs)
         print("RP6_BINHOST_BUILD_BEGIN", flush=True)
@@ -907,8 +981,65 @@ def install() -> None:
             found = any("Emerging binary" in line and needle in line for line in plain.splitlines())
             if not found:
                 die(f"emerge log does not show a binary install of {needle}")
+        lavapipe_dir = os.environ.get("QEMU_LAVAPIPE_DIR", "").strip()
+        if lavapipe_dir:
+            install_qemu_lavapipe(root, Path(lavapipe_dir), pins, log)
     finally:
         mounts.close()
+
+
+def install_qemu_lavapipe(root: Path, binhost: Path, pins: dict[str, str], log: Path) -> None:
+    """Replace the test root's Mesa with lavapipe. The device binhost is untouched."""
+    if not (binhost / "Packages").is_file():
+        die(f"QEMU_LAVAPIPE_DIR {binhost} has no Packages index")
+    index = (binhost / "Packages").read_text(encoding="utf-8")
+    if "lavapipe" not in index:
+        die("qemu lavapipe binhost index does not mention lavapipe")
+    use_file = root / "etc/portage/package.use/rp6-os"
+    lines = []
+    for line in use_file.read_text(encoding="utf-8").splitlines():
+        if line.startswith("media-libs/mesa "):
+            lines.append("media-libs/mesa " + lavapipe_mesa_use(pins))
+        else:
+            lines.append(line)
+    use_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    conf = root / "etc/portage/binrepos.conf/rp6-qemu.conf"
+    conf.write_text(
+        "\n".join(
+            [
+                "[rp6-qemu]",
+                "priority = 10000",
+                "sync-uri = http://127.0.0.1:8766",
+                "verify-signature = false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    handler = partial(SimpleHTTPRequestHandler, directory=str(binhost))
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 8766), handler)
+    except OSError as exc:
+        die(f"lavapipe binhost http server failed: {exc}")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    code = stream_chroot(
+        root,
+        "NOCOLOR=1 emerge --getbinpkgonly --oneshot --verbose --ask=n --autounmask=n "
+        "--with-bdeps=n " + pins["MESA_ATOM"],
+        log,
+    )
+    server.shutdown()
+    if code != 0:
+        die("emerge -G of the qemu lavapipe mesa failed")
+    icds = list((root / "usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
+    if not icds:
+        die("lavapipe mesa did not install an lvp ICD")
+    freedreno = list((root / "usr/share/vulkan/icd.d").glob("*freedreno*"))
+    turnip = list((root / "usr/share/vulkan/icd.d").glob("*turnip*"))
+    if freedreno or turnip:
+        die(f"device ICD still installed in the qemu root: {freedreno + turnip}")
+    print("RP6_QEMU_LAVAPIPE_INSTALLED", flush=True)
 
 
 def self_test() -> None:
@@ -925,7 +1056,10 @@ def self_test() -> None:
     assert pins["PAMBASE_ATOM"] == "sys-auth/pambase"
     assert pins["GAMESCOPE_ATOM"] == "=gui-wm/gamescope-3.17.1"
     assert pins["FEX_ATOM"] == "=app-emulation/FEX-2610"
-    assert pins["SWIFTSHADER_ATOM"] == "=media-libs/swiftshader-20261125"
+    assert pins["SWIFTSHADER_ATOM"] not in atoms(pins)
+    assert "video_cards_lavapipe" in lavapipe_mesa_use(pins)
+    assert "-video_cards_freedreno" in lavapipe_mesa_use(pins).split()
+    assert "-llvm" not in lavapipe_mesa_use(pins).split()
     assert pins["BINPKG_SIGNING"] == "skipped"
     assert atom_matches("sys-auth/elogind", "sys-auth/elogind-255.17")
     assert not atom_matches("=gui-wm/gamescope-3.17.1", "gui-wm/gamescope-3.17.2")

@@ -62,6 +62,14 @@ jobs:
           path: ${{ runner.temp }}/rp6-os-binhost/out/manifest.txt
           if-no-files-found: error
 
+      - name: Upload QEMU lavapipe binhost
+        uses: actions/upload-artifact@v4
+        with:
+          name: binhost-qemu-lavapipe
+          path: ${{ runner.temp }}/rp6-os-binhost/out/qemu-lavapipe
+          if-no-files-found: error
+          compression-level: 0
+
   install:
     needs: build
     runs-on: ubuntu-24.04-arm
@@ -118,11 +126,18 @@ jobs:
           name: binhost-stage-root
           path: stage-root
 
+      - name: Download QEMU lavapipe binhost
+        uses: actions/download-artifact@v4
+        with:
+          name: binhost-qemu-lavapipe
+          path: qemu-lavapipe
+
       - name: Boot the gamescope session
         env:
           GH_TOKEN: ${{ github.token }}
           WORK_DIR: ${{ runner.temp }}/rp6-os-session
           BINHOST_DIR: ${{ github.workspace }}/binhost
+          QEMU_LAVAPIPE_DIR: ${{ github.workspace }}/qemu-lavapipe
           ROOTFS: ${{ github.workspace }}/stage-root/rp6-os-arm64-openrc-rootfs.tar.zst
         run: python3 scripts/session_qemu.py
 
