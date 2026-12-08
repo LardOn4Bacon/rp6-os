@@ -18,7 +18,7 @@ A public document named Spades Port `PORTING.md` was not found while writing PLA
 
 `overlay/app-emulation/FEX` follows the Asahi overlay's FEX-2610 ebuild (GPL-2, Asahi overlay authors), including the vendored commit ids for rpmalloc, jemalloc, cpp-optparse, and unordered_dense. The ioctl emulator also needs `FEX-Emu/drm-headers` at `3e498369`, the submodule pin of tag FEX-2610. Those headers are MIT UAPI copies. Upstream FEX is MIT. Thunks are not built. The x86-64 rootfs is fetched from `https://rootfs.fex-emu.gg/RootFS_links.json` and is not committed.
 
-`overlay/media-libs/swiftshader` is Google's SwiftShader, Apache-2.0, commit `391ec386e00f0918de2aff8841419bda24cdbf71`. The build uses the in-tree Subzero backend. It is the Vulkan ICD for the QEMU headless session only. The handheld ICD is Mesa Turnip.
+`overlay/media-libs/swiftshader` is Google's SwiftShader, Apache-2.0, commit `391ec386e00f0918de2aff8841419bda24cdbf71`. The build uses the LLVM 10.0 snapshot shipped inside that archive. Subzero has no aarch64 target, and the separate LLVM git submodule is not fetched. It is the Vulkan ICD for the QEMU headless session only. The handheld ICD is Mesa Turnip.
 
 The Steam client is not in this repository. `scripts/fetch_steam_client.py` downloads it from `https://client-update.fastly.steamstatic.com/steam_client_linuxarm64`. Those bytes are proprietary, under Valve's Steam Subscriber Agreement.
 

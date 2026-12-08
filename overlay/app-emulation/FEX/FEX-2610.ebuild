@@ -16,13 +16,35 @@ inherit cmake
 DESCRIPTION="Fast usermode x86 and x86-64 emulator for AArch64 Linux"
 HOMEPAGE="https://fex-emu.com"
 
+# Submodules at tag FEX-2610 (commit 14c92681), from
+# `git ls-tree -r FEX-2610`. GitHub's tag archive ships the gitlink
+# directories empty. This ebuild fetches every one the configured build
+# compiles. Flags are BUILD_TESTING=OFF, BUILD_THUNKS=OFF,
+# BUILD_FEXCONFIG=OFF, and the CMake defaults ENABLE_VIXL_*=OFF,
+# ENABLE_ZYDIS=OFF, ENABLE_FEXCORE_PROFILER=OFF.
+#
+# Fetched (add_subdirectory or a compile include, and the tree is empty):
+#   External/rpmalloc          ENABLE_FEX_ALLOCATOR defaults ON
+#   External/jemalloc_glibc    ENABLE_JEMALLOC_GLIBC_ALLOC defaults ON
+#   External/unordered_dense   find_package misses; no system package
+#   External/drm-headers       fex-drm/*.h. libdrm 2.4.134 lacks asahi,
+#                              nova, panthor, pvr, and xe
+#   Source/Common/cpp-optparse not under External/, still a submodule
+#
+# Already populated in the tag archive: External/SoftFloat-3e,
+# External/cephes, External/tiny-json.
+#
+# Left empty on purpose. CMake uses the system package instead:
+#   External/fmt        dev-libs/libfmt
+#   External/range-v3   dev-cpp/range-v3
+#   External/xxhash     dev-libs/xxhash
+# Not referenced with these flags: Catch2, Vulkan-Headers,
+# fex-gcc-target-tests-bins, fex-gvisor-tests-bins, fex-posixtest-bins,
+# tracy, vixl, zydis.
 RPMALLOC_HASH="09142d726429416bfa7b459151515fe3ab7622dd"
 JEMALLOC_GLIBC_HASH="8436195ad5e1bc347d9b39743af3d29abee59f06"
 CPP_OPTPARSE_HASH="9f94388a339fcbb0bc95c17768eb786c85988f6e"
 UNORDERED_DENSE_HASH="3234af2c03549bc85656bfd3a86993bf1cd8aef1"
-# Submodule External/drm-headers at tag FEX-2610. The release tarball omits it.
-# These are the MIT UAPI headers the ioctl emulator includes as fex-drm/*.h.
-# System libdrm 2.4.134 does not ship several of them (asahi, nova, panthor, pvr, xe).
 DRM_HEADERS_HASH="3e49836995c1dcb3df709440ad2f270b569c6a5f"
 
 SRC_URI="

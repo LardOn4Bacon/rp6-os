@@ -3,10 +3,13 @@
 #
 # rp6-os overlay. Upstream is google/swiftshader, Apache-2.0, commit
 # 391ec386e00f0918de2aff8841419bda24cdbf71 (2026-11-25).
-# Reactor uses the in-tree Subzero backend so this package does not
-# download SwiftShader's LLVM submodule and does not change the Mesa
-# pin. It is the Vulkan ICD for gamescope --backend headless under QEMU.
-# The Pocket 6 session uses Mesa Turnip and does not install this ICD.
+# Reactor uses the vendored LLVM 10.0 that the release archive already
+# contains (third_party/llvm-10.0). Subzero has no aarch64 code generator:
+# its CMake leaves SUBZERO_TARGET_CPU empty, -DSZTARGET="" is passed, and
+# IceTargetLowering.cpp fails on Target_. REACTOR_BACKEND=LLVM-Submodule
+# would fetch SwiftShader's separate LLVM git checkout, which this ebuild
+# does not do. Mesa stays -llvm; this ICD is only for the QEMU headless
+# session. The Pocket 6 session uses Mesa Turnip and does not install it.
 
 EAPI=8
 
@@ -26,7 +29,8 @@ KEYWORDS="~arm64"
 src_configure() {
 	local mycmakeargs=(
 		-DCMAKE_BUILD_TYPE=Release
-		-DREACTOR_BACKEND=Subzero
+		-DREACTOR_BACKEND=LLVM
+		-DSWIFTSHADER_LLVM_VERSION=10.0
 		-DSWIFTSHADER_BUILD_TESTS=OFF
 		-DSWIFTSHADER_BUILD_BENCHMARKS=OFF
 		-DSWIFTSHADER_BUILD_PVR=OFF
