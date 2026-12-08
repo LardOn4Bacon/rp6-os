@@ -32,11 +32,9 @@ DTB_FILE = "qcs8550-retroidpocket-rp6.dtb"
 MODULES_TAR = "rp6-modules.tar.zst"
 
 LAYOUT_KEYS = (
-    "DISK_UUID",
-    "ESP_PARTUUID",
-    "ROOT_A_PARTUUID",
-    "ROOT_B_PARTUUID",
-    "DATA_PARTUUID",
+    "DISK_ID",
+    "ESP_MBR_TYPE",
+    "LINUX_MBR_TYPE",
     "ROOT_A_FS_UUID",
     "ROOT_B_FS_UUID",
     "DATA_FS_UUID",
@@ -45,21 +43,15 @@ LAYOUT_KEYS = (
     "ROOT_A_LABEL",
     "ROOT_B_LABEL",
     "DATA_LABEL",
-    "ESP_NAME",
-    "ROOT_A_NAME",
-    "ROOT_B_NAME",
-    "DATA_NAME",
-    "ESP_TYPE",
-    "ROOT_TYPE",
-    "DATA_TYPE",
     "ESP_MIB",
     "DATA_MIB",
     "DTB_NAME",
     "BINHOST_URI",
 )
 
-# GPT partition names this image must not carry. Matched exactly, after
-# case folding. Directory names such as /boot/efi are not partition names.
+# Names an MBR entry must not grow. The table has no name field. Matched
+# exactly, after case folding. Directory names such as /boot/efi are not
+# partition names.
 FORBIDDEN_PARTNAMES = frozenset(
     {
         "abl",
@@ -153,10 +145,15 @@ def load_layout(path: Path = LAYOUT_PATH) -> dict[str, str]:
     for key in uuid_keys:
         if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", pins[key]):
             raise LayoutError(f"{path}: {key} is not a lowercase version-4 UUID")
-    for key in ("ESP_TYPE", "ROOT_TYPE", "DATA_TYPE"):
-        if not re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", pins[key]):
-            raise LayoutError(f"{path}: {key} is not a GUID")
-        pins[key] = pins[key].upper()
+    if not re.fullmatch(r"[0-9A-Fa-f]{8}", pins["DISK_ID"]):
+        raise LayoutError(f"{path}: DISK_ID is not eight hex digits")
+    pins["DISK_ID"] = pins["DISK_ID"].upper()
+    if pins["ESP_MBR_TYPE"].lower() != "c":
+        raise LayoutError(f"{path}: ESP_MBR_TYPE is {pins['ESP_MBR_TYPE']}")
+    if pins["LINUX_MBR_TYPE"].lower() != "da":
+        raise LayoutError(f"{path}: LINUX_MBR_TYPE is {pins['LINUX_MBR_TYPE']}")
+    pins["ESP_MBR_TYPE"] = "c"
+    pins["LINUX_MBR_TYPE"] = "da"
     if not re.fullmatch(r"[0-9A-F]{8}", pins["ESP_VOL_ID"]):
         raise LayoutError(f"{path}: ESP_VOL_ID is not eight hex digits")
     for key in ("ESP_MIB", "DATA_MIB"):
@@ -164,20 +161,21 @@ def load_layout(path: Path = LAYOUT_PATH) -> dict[str, str]:
             raise LayoutError(f"{path}: {key} is not a MiB size")
     if pins["DTB_NAME"] != DTB_FILE:
         raise LayoutError(f"{path}: DTB_NAME is {pins['DTB_NAME']}")
-    for key in ("ESP_LABEL", "ROOT_A_LABEL", "ROOT_B_LABEL", "DATA_LABEL", "ESP_NAME", "ROOT_A_NAME", "ROOT_B_NAME", "DATA_NAME"):
+    for key in ("ESP_LABEL", "ROOT_A_LABEL", "ROOT_B_LABEL", "DATA_LABEL"):
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,16}", pins[key]):
             raise LayoutError(f"{path}: {key} is not a short label")
-    if pins["ESP_LABEL"].casefold() != pins["ESP_NAME"].casefold():
-        raise LayoutError("ESP label and partition name differ")
-    own = {pins[key].casefold() for key in ("ESP_NAME", "ROOT_A_NAME", "ROOT_B_NAME", "DATA_NAME")}
-    if len(own) != 4:
-        raise LayoutError("partition names are not unique")
-    banned = own & FORBIDDEN_PARTNAMES
-    if banned:
-        raise LayoutError(f"layout uses a forbidden partition name: {sorted(banned)}")
+    if pins["ESP_LABEL"].casefold() in FORBIDDEN_PARTNAMES:
+        raise LayoutError("ESP label is a forbidden name")
     if not pins["BINHOST_URI"].startswith("https://"):
         raise LayoutError("BINHOST_URI is not https")
     return pins
+
+
+def mbr_partuuid(layout: dict[str, str], number: int) -> str:
+    """Linux PARTUUID for an MBR slot: disk signature, hyphen, partition number."""
+    if number not in {1, 2, 3, 4}:
+        raise LayoutError(f"MBR partition {number}")
+    return f"{layout['DISK_ID'].lower()}-{number:02x}"
 
 
 def mib_to_sectors(mib: int) -> int:
@@ -192,8 +190,8 @@ def slot_cmdline(layout: dict[str, str], slot: str) -> str:
     """
     if slot not in {"a", "b"}:
         raise LayoutError(f"slot is {slot}")
-    key = "ROOT_A_PARTUUID" if slot == "a" else "ROOT_B_PARTUUID"
-    return f"root=PARTUUID={layout[key]} rootfstype=ext4 rootwait rp6os.slot={slot}"
+    number = 2 if slot == "a" else 3
+    return f"root=PARTUUID={mbr_partuuid(layout, number)} rootfstype=ext4 rootwait rp6os.slot={slot}"
 
 
 def stock_entries(layout: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
@@ -483,32 +481,30 @@ def read_partition_table(image: Path) -> dict:
 
 def assert_partition_table(table: dict, layout: dict[str, str]) -> list[dict]:
     pt = table.get("partitiontable") or {}
-    if pt.get("label") != "gpt":
+    if pt.get("label") != "dos":
         raise LayoutError(f"partition table label is {pt.get('label')!r}")
     if str(pt.get("unit", "sectors")) != "sectors":
         raise LayoutError(f"partition table unit is {pt.get('unit')!r}")
-    if str(pt.get("id", "")).lower() != layout["DISK_UUID"]:
-        raise LayoutError(f"disk GUID is {pt.get('id')!r}")
+    disk_id = str(pt.get("id", "")).lower().removeprefix("0x")
+    if disk_id != layout["DISK_ID"].lower():
+        raise LayoutError(f"MBR disk id is {pt.get('id')!r}")
     parts = list(pt.get("partitions") or [])
     if len(parts) != 4:
-        raise LayoutError(f"GPT has {len(parts)} partitions")
+        raise LayoutError(f"MBR has {len(parts)} partitions")
     spec = (
-        ("ESP", "ESP_NAME", "ESP_PARTUUID", "ESP_TYPE", "ESP_MIB"),
-        ("root A", "ROOT_A_NAME", "ROOT_A_PARTUUID", "ROOT_TYPE", ""),
-        ("root B", "ROOT_B_NAME", "ROOT_B_PARTUUID", "ROOT_TYPE", ""),
-        ("data", "DATA_NAME", "DATA_PARTUUID", "DATA_TYPE", "DATA_MIB"),
+        ("ESP", "ESP_MBR_TYPE", True, "ESP_MIB"),
+        ("root A", "LINUX_MBR_TYPE", False, ""),
+        ("root B", "LINUX_MBR_TYPE", False, ""),
+        ("data", "LINUX_MBR_TYPE", False, "DATA_MIB"),
     )
-    for part, (kind, name_key, uuid_key, type_key, size_key) in zip(parts, spec, strict=True):
+    for part, (kind, type_key, bootable, size_key) in zip(parts, spec, strict=True):
         name = str(part.get("name", ""))
-        if name.casefold() in FORBIDDEN_PARTNAMES:
-            raise LayoutError(f"{kind} partition name {name!r} is forbidden")
-        if name.casefold() != layout[name_key].casefold():
-            raise LayoutError(f"{kind} name is {name!r}")
-        if str(part.get("uuid", "")).lower() != layout[uuid_key]:
-            raise LayoutError(f"{kind} PARTUUID is {part.get('uuid')!r}")
-        got_type = str(part.get("type", "")).upper().strip("{}")
-        if got_type != layout[type_key]:
-            raise LayoutError(f"{kind} type is {got_type!r}")
+        if name:
+            raise LayoutError(f"{kind} has partition name {name!r}")
+        if str(part.get("type", "")).lower() != layout[type_key]:
+            raise LayoutError(f"{kind} type is {part.get('type')!r}")
+        if bool(part.get("bootable")) != bootable:
+            raise LayoutError(f"{kind} bootable is {bool(part.get('bootable'))}")
         start = int(part["start"])
         size = int(part["size"])
         if start % 2048 or size % 2048:

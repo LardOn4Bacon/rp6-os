@@ -13,7 +13,7 @@ Either of these writers works:
 1. [balenaEtcher](https://etcher.balena.io/). Flash from file, choose `rp6-os-sd.img`, choose the microSD card, and flash.
 2. [Raspberry Pi Imager](https://www.raspberrypi.com/software/). Choose "Use custom", then `rp6-os-sd.img`, then the card, and write.
 
-Pick the card, not the PC's own disk. If Windows offers to format the card afterwards, decline. The card is supposed to have partitions Windows does not understand.
+Pick the card, not the PC's own disk. If Windows offers to format the card afterwards, decline. The image is an MBR disk, the same kind of table Armada writes. The first partition is the FAT one, marked bootable. The other three are the two Linux slots and a data partition. Write the whole image. Do not create or resize the partitions yourself.
 
 ## On the Pocket 6
 

@@ -35,9 +35,11 @@ from sd_layout import (  # noqa: E402
     QEMU_CONSOLE,
     REPO,
     LayoutError,
+    load_layout,
     loader_default,
     parse_entry,
     pick_filename,
+    slot_cmdline,
     qemu_append,
 )
 
@@ -588,7 +590,7 @@ def boot_image(work: Path, src: Path) -> None:
 def self_test() -> None:
     image = Path("/tmp/rp6-os-sd.img")
     kernel = Path("/tmp/Image")
-    options = "root=PARTUUID=c3e1a00a-7b24-4f10-8a55-0e51b0e5a00a rootfstype=ext4 rootwait rp6os.slot=a"
+    options = slot_cmdline(load_layout(), "a")
     cmd = qemu_command(image, kernel, qemu_append(options), "tcg")
     assert_command(cmd, options)
     if "accel=tcg" not in cmd[2] or "max" not in cmd:

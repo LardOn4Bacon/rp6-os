@@ -35,7 +35,7 @@ jobs:
           WORK_DIR: ${{ runner.temp }}/rp6-os-sd-image
         run: python3 scripts/fetch_image_inputs.py
 
-      - name: Assemble GPT SD image
+      - name: Assemble MBR SD image
         env:
           WORK_DIR: ${{ runner.temp }}/rp6-os-sd-image
         run: python3 scripts/build_sd_image.py
@@ -59,7 +59,7 @@ jobs:
       - name: Upload SD image
         uses: actions/upload-artifact@v4
         with:
-          name: sd-image-gpt
+          name: sd-image-mbr
           path: |
             ${{ runner.temp }}/rp6-os-sd-image/out/rp6-os-sd.img.zst
             ${{ runner.temp }}/rp6-os-sd-image/out/rp6-os-sd.img.zst.sha256
@@ -86,7 +86,7 @@ jobs:
       - name: Download the SD image
         uses: actions/download-artifact@v4
         with:
-          name: sd-image-gpt
+          name: sd-image-mbr
           path: ${{ runner.temp }}/rp6-os-qemu/in
 
       - name: Boot slot A and slot B

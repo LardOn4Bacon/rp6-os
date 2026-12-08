@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble the phase 1 GPT SD image.
+"""Assemble the phase 1 MBR SD image.
 
 Inputs are the OpenRC stage-root artifact and the kernel artifact
 (Image, qcs8550-retroidpocket-rp6.dtb, rp6-modules.tar.zst). OpenABL
@@ -21,6 +21,7 @@ Layout, from build/sd-image.env:
   modules. Slot B is not empty: once slot A's tries are gone, the other
   slot has to be a root that can reach userspace. The files that differ
   are /etc/fstab (its own root PARTUUID) and /etc/rp6-os-slot.
+  The PARTUUID is the MBR disk signature plus the partition number.
 - rp6-data, a 256 MiB ext4 placeholder for the Steam library partition
   in PLATFORM.md. Sizing it for a library would dominate the artifact.
   Growing it is a later write on this card.
@@ -59,6 +60,7 @@ from sd_layout import (  # noqa: E402
     dtb_ok,
     image_ok,
     load_layout,
+    mbr_partuuid,
     mib_to_sectors,
     parse_entry,
     pick_filename,
@@ -317,8 +319,8 @@ def install_ready_service(root: Path) -> None:
 def fstab_text(root_partuuid: str, layout: dict[str, str]) -> str:
     rows = [
         f"PARTUUID={root_partuuid}  /  ext4  defaults  0  1",
-        f"PARTUUID={layout['ESP_PARTUUID']}  /boot/efi  vfat  defaults,umask=0077,nofail  0  2",
-        f"PARTUUID={layout['DATA_PARTUUID']}  /var/lib/rp6/data  ext4  defaults,nofail  0  2",
+        f"PARTUUID={mbr_partuuid(layout, 1)}  /boot/efi  vfat  defaults,umask=0077,nofail  0  2",
+        f"PARTUUID={mbr_partuuid(layout, 4)}  /var/lib/rp6/data  ext4  defaults,nofail  0  2",
         "",
     ]
     return "\n".join(rows)
@@ -404,23 +406,24 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
     esp_sectors = mib_to_sectors(int(layout["ESP_MIB"]))
     data_sectors = mib_to_sectors(int(layout["DATA_MIB"]))
     specs = [
-        (esp_sectors, layout["ESP_TYPE"], layout["ESP_PARTUUID"], layout["ESP_NAME"]),
-        (root_sectors, layout["ROOT_TYPE"], layout["ROOT_A_PARTUUID"], layout["ROOT_A_NAME"]),
-        (root_sectors, layout["ROOT_TYPE"], layout["ROOT_B_PARTUUID"], layout["ROOT_B_NAME"]),
-        (data_sectors, layout["DATA_TYPE"], layout["DATA_PARTUUID"], layout["DATA_NAME"]),
+        (esp_sectors, layout["ESP_MBR_TYPE"], True),
+        (root_sectors, layout["LINUX_MBR_TYPE"], False),
+        (root_sectors, layout["LINUX_MBR_TYPE"], False),
+        (data_sectors, layout["LINUX_MBR_TYPE"], False),
     ]
     cursor = 2048
     lines = [
-        "label: gpt",
-        f"label-id: {layout['DISK_UUID']}",
+        "label: dos",
+        f"label-id: 0x{layout['DISK_ID'].lower()}",
         "unit: sectors",
         "sector-size: 512",
         "",
     ]
-    for size, type_guid, partuuid, name in specs:
-        lines.append(
-            f"start={cursor}, size={size}, type={type_guid}, uuid={partuuid}, name={name}"
-        )
+    for size, type_code, bootable in specs:
+        line = f"start={cursor}, size={size}, type={type_code}"
+        if bootable:
+            line += ", bootable"
+        lines.append(line)
         cursor += size
     disk_sectors = cursor + 4096
     image = out / RAW_NAME
@@ -496,8 +499,8 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         print("copy root slot B", flush=True)
         rsync_root(root, slot_b)
         for dest, partuuid, slot in (
-            (slot_a, layout["ROOT_A_PARTUUID"], "a"),
-            (slot_b, layout["ROOT_B_PARTUUID"], "b"),
+            (slot_a, mbr_partuuid(layout, 2), "a"),
+            (slot_b, mbr_partuuid(layout, 3), "b"),
         ):
             fstab = dest / "etc" / "fstab"
             fstab.write_text(fstab_text(partuuid, layout), encoding="utf-8")
@@ -592,7 +595,10 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         ("image_file", RAW_NAME),
         ("image_bytes", str(raw_bytes)),
         ("image_sha256", raw_sha),
-        ("disk_uuid", layout["DISK_UUID"]),
+        ("partition_table", "dos"),
+        ("disk_id", layout["DISK_ID"].lower()),
+        ("esp_mbr_type", layout["ESP_MBR_TYPE"]),
+        ("linux_mbr_type", layout["LINUX_MBR_TYPE"]),
         ("esp_mib", layout["ESP_MIB"]),
         ("root_mib", str(root_mib)),
         ("data_mib", layout["DATA_MIB"]),
@@ -662,8 +668,23 @@ def self_test() -> None:
         die("slot A entry did not round-trip")
     if "devicetree" in text_a or "initrd" in text_a or "console=" in text_a:
         die("slot A entry carries a devicetree, initrd, or console")
-    if layout["ROOT_A_PARTUUID"] not in text_a or layout["ROOT_B_PARTUUID"] not in text_b:
+    if mbr_partuuid(layout, 2) not in text_a or mbr_partuuid(layout, 3) not in text_b:
         die("entries lost their root PARTUUID")
+    esp_sectors = mib_to_sectors(int(layout["ESP_MIB"]))
+    root_sectors = mib_to_sectors(256)
+    data_sectors = mib_to_sectors(int(layout["DATA_MIB"]))
+    cursor = 2048
+    parts = []
+    for index, size in enumerate((esp_sectors, root_sectors, root_sectors, data_sectors)):
+        part = {"start": cursor, "size": size, "type": "c" if index == 0 else "da"}
+        if index == 0:
+            part["bootable"] = True
+        parts.append(part)
+        cursor += size
+    assert_partition_table(
+        {"partitiontable": {"label": "dos", "id": "0x6f0e2c4a", "unit": "sectors", "partitions": parts}},
+        layout,
+    )
     if render_loader_conf() != LOADER_CONF:
         die("loader.conf drifted")
     name = entry_a["filename"]

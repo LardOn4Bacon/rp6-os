@@ -6,9 +6,10 @@ read-only. It does not boot QEMU and it does not talk to a device.
 
 What is checked:
 
-- GPT label, disk GUID, four packed partitions, the pinned names,
-  PARTUUIDs, type GUIDs, and the pinned ESP and data sizes.
-- Partition names are not Android internal-storage names.
+- MBR (dos) label, disk signature, four packed partitions, type c on
+  the bootable FAT partition and type da on the other three, and the
+  pinned ESP and data sizes. Partitions have no names.
+- blkid PARTUUID values are the disk signature plus the partition number.
 - ESP has loader/loader.conf, the two Type #1 entries, a per-slot
   Image, and dtbs/qcom/qcs8550-retroidpocket-rp6.dtb. It has no
   EFI/BOOT/BOOTAA64.EFI. The entries name the slot kernel and the slot
@@ -59,6 +60,7 @@ from sd_layout import (  # noqa: E402
     elf_machine,
     image_ok,
     load_layout,
+    mbr_partuuid,
     loader_default,
     parse_entry,
     pick_filename,
@@ -300,7 +302,7 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
     fstab = (slot / "etc" / "fstab").read_text(encoding="utf-8")
     if root_partuuid(fstab) != root_uuid:
         die(f"{slot_name} fstab root is not {root_uuid}")
-    if layout["ESP_PARTUUID"] not in fstab or layout["DATA_PARTUUID"] not in fstab:
+    if mbr_partuuid(layout, 1) not in fstab or mbr_partuuid(layout, 4) not in fstab:
         die(f"{slot_name} fstab does not mount the ESP and the data partition")
     for needle in CONTENT_NEEDLES:
         if needle.decode("ascii") in fstab.casefold():
@@ -400,19 +402,19 @@ def check_image(image: Path, layout: dict[str, str]) -> None:
         if blkid_tag(nodes[0], "LABEL") != layout["ESP_LABEL"]:
             die(f"ESP label is {blkid_tag(nodes[0], 'LABEL')!r}")
         esp_part = blkid_tag(nodes[0], "PARTUUID").lower()
-        if esp_part and esp_part != layout["ESP_PARTUUID"]:
+        if esp_part != mbr_partuuid(layout, 1):
             die(f"ESP PARTUUID is {esp_part}")
-        for node, label, fs_uuid in (
-            (nodes[1], layout["ROOT_A_LABEL"], layout["ROOT_A_FS_UUID"]),
-            (nodes[2], layout["ROOT_B_LABEL"], layout["ROOT_B_FS_UUID"]),
-            (nodes[3], layout["DATA_LABEL"], layout["DATA_FS_UUID"]),
+        for number, node, label, fs_uuid in (
+            (2, nodes[1], layout["ROOT_A_LABEL"], layout["ROOT_A_FS_UUID"]),
+            (3, nodes[2], layout["ROOT_B_LABEL"], layout["ROOT_B_FS_UUID"]),
+            (4, nodes[3], layout["DATA_LABEL"], layout["DATA_FS_UUID"]),
         ):
             if blkid_tag(node, "LABEL") != label:
                 die(f"{node} label is {blkid_tag(node, 'LABEL')!r}")
             if blkid_tag(node, "UUID").lower() != fs_uuid:
                 die(f"{node} filesystem UUID is {blkid_tag(node, 'UUID')!r}")
             partuuid = blkid_tag(node, "PARTUUID").lower()
-            if partuuid and partuuid not in {layout["ROOT_A_PARTUUID"], layout["ROOT_B_PARTUUID"], layout["DATA_PARTUUID"]}:
+            if partuuid != mbr_partuuid(layout, number):
                 die(f"{node} PARTUUID is {partuuid}")
         if find_optional(esp, ["EFI"]) is not None:
             die("ESP has an EFI directory")
@@ -455,8 +457,8 @@ def check_image(image: Path, layout: dict[str, str]) -> None:
             die("menu DTB lost the panel compatible or the model name")
         if b"vtdr6130,rp6" in dtb_blob:
             die("menu DTB contains ROCKNIX's panel compatible")
-        openrc_a = check_root(slot_a, layout, layout["ROOT_A_PARTUUID"], "a")
-        openrc_b = check_root(slot_b, layout, layout["ROOT_B_PARTUUID"], "b")
+        openrc_a = check_root(slot_a, layout, mbr_partuuid(layout, 2), "a")
+        openrc_b = check_root(slot_b, layout, mbr_partuuid(layout, 3), "b")
         if openrc_a != openrc_b:
             die("slot copies of usr/bin/openrc differ")
         release_a = [path.name for path in (slot_a / "usr/lib/modules").iterdir() if path.name.endswith("-rp6os")]
@@ -467,7 +469,7 @@ def check_image(image: Path, layout: dict[str, str]) -> None:
         fstab_b = (slot_b / "etc" / "fstab").read_text(encoding="utf-8")
         if fstab_a == fstab_b:
             die("slot fstab files are identical")
-        if layout["ROOT_B_PARTUUID"] in fstab_a or layout["ROOT_A_PARTUUID"] in fstab_b:
+        if mbr_partuuid(layout, 3) in fstab_a or mbr_partuuid(layout, 2) in fstab_b:
             die("a slot fstab names the other slot's root")
         data_names = {path.name for path in data.iterdir()}
         if data_names - {"lost+found"}:
