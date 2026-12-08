@@ -705,9 +705,9 @@ def build() -> None:
 def make_world_readable(path: Path) -> None:
     """Let the CI runner read files this root build just wrote.
 
-    upload-artifact runs as the runner user. quickpkg leaves category
-    directories such as acct-group mode 0700, and scandir fails on the
-    first one.
+    upload-artifact runs as the runner user. Portage creates some
+    category directories, including acct-group, as root mode 0700, and
+    scandir fails on the first one.
     """
     if path.is_symlink() or not path.exists():
         return
