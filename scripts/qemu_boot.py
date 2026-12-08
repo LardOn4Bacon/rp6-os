@@ -90,7 +90,7 @@ def work_dir() -> Path:
 def ensure_root() -> None:
     if os.geteuid() == 0:
         return
-    kept = "WORK_DIR,RP6_QEMU_TIMEOUT"
+    kept = "WORK_DIR,RP6_QEMU_TIMEOUT,GITHUB_STEP_SUMMARY"
     os.execvp("sudo", ["sudo", f"--preserve-env={kept}", sys.executable, *sys.argv])
 
 
@@ -499,6 +499,53 @@ INJECTED_NAMES = (
 )
 
 
+def capture_event_count(text: str) -> int | None:
+    """The diag line is `capture: ok events=N seconds=S`. The last one wins."""
+    count: int | None = None
+    for line in text.splitlines():
+        if not line.startswith("capture: ok events="):
+            continue
+        number = line.split("events=", 1)[1].split()[0]
+        if number.isdigit():
+            count = int(number)
+    return count
+
+
+def assert_input_capture(text: str, slot: str) -> None:
+    """QEMU virt is expected to inject a sample pad through uinput.
+
+    events=0 means the capture saw nothing. That fails this boot, including
+    when the kernel logged `uinput: unavailable`.
+    """
+    events = capture_event_count(text)
+    if events == 0:
+        die(f"slot {slot} input capture logged events=0\n{text[-2000:]}")
+    if "uinput: injected" not in text:
+        detail = "uinput: unavailable" if "uinput: unavailable" in text else "no uinput line"
+        shown = "missing" if events is None else str(events)
+        die(f"slot {slot} expected uinput injection ({detail}, events={shown})\n{text[-2000:]}")
+    if events is None:
+        die(f"slot {slot} input log has no capture event count\n{text[-2000:]}")
+    absent = [needle for needle in INJECTED_NAMES if needle not in text]
+    if absent:
+        die(f"slot {slot} injected events missing {absent}\n{text[-2000:]}")
+
+
+def note_diag(slot: str, text: str) -> None:
+    path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if not path:
+        return
+    body = text if len(text) <= 12000 else text[:12000] + "\n...truncated\n"
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"### diag slot {slot}\n\n```\n{body}")
+            if not body.endswith("\n"):
+                handle.write("\n")
+            handle.write("```\n")
+    except OSError as exc:
+        print(f"job summary skipped: {exc}", flush=True)
+
+
 def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str:
     """The FAT folder the owner would zip. QEMU virt has no gamepad."""
     esp = Esp(image, scratch)
@@ -527,6 +574,15 @@ def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str
         if missing:
             die(f"slot {slot} log {boot.name} is missing {missing}")
         text = (boot / "input.txt").read_text(encoding="utf-8", errors="replace")
+        # Keep the folder even when a later check fails, so the artifact
+        # still has input.txt.
+        dest = out_dir / f"diag-{slot}"
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True)
+        for path in boot.iterdir():
+            if path.is_file():
+                shutil.copyfile(path, dest / path.name)
         lines = text.splitlines()
         if not lines or lines[0] != DIAG_PROMPT:
             die(f"slot {slot} input prompt is {lines[:1]!r}")
@@ -537,12 +593,8 @@ def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str
                 die(f"slot {slot} input log missing {needle}\n{text[-1500:]}")
         if "Traceback" in text or "capture: error" in text:
             die(f"slot {slot} input capture failed\n{text[-2000:]}")
-        if "uinput: injected" in text:
-            absent = [needle for needle in INJECTED_NAMES if needle not in text]
-            if absent:
-                die(f"slot {slot} injected events missing {absent}\n{text[-2000:]}")
-        elif "uinput: unavailable" not in text:
-            die(f"slot {slot} input log did not say whether uinput ran\n{text[-1500:]}")
+        assert_input_capture(text, slot)
+        note_diag(slot, text)
         bls = (boot / "bls.txt").read_text(encoding="utf-8", errors="replace")
         cmdline = (boot / "cmdline.txt").read_text(encoding="utf-8", errors="replace")
         if f"slot={slot}" not in bls or f"rp6os.slot={slot}" not in cmdline:
@@ -559,13 +611,6 @@ def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str
                 total += path.stat().st_size
         if total > 6 * 1024 * 1024:
             die(f"slot {slot} rp6os-logs is {total} bytes")
-        dest = out_dir / f"diag-{slot}"
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.mkdir(parents=True)
-        for path in boot.iterdir():
-            if path.is_file():
-                shutil.copyfile(path, dest / path.name)
         print(f"RP6_DIAG_{slot.upper()}={boot.name} bytes={total}", flush=True)
         return text
     finally:
@@ -751,6 +796,35 @@ def self_test() -> None:
         die("ready service does not wait for the diag log before the marker")
     if "/run/rp6-diag/capture-done" not in ready:
         die("ready service does not look for the diag flush flag")
+
+    def input_log(events: int, uinput_line: str, names: tuple[str, ...] = INJECTED_NAMES) -> str:
+        lines = [uinput_line, *names, f"capture: ok events={events} seconds=60"]
+        return "\n".join(lines) + "\n"
+
+    def expect_input_fail(text: str, needle: str) -> None:
+        try:
+            assert_input_capture(text, "a")
+        except Fail as exc:
+            if needle not in str(exc):
+                die(f"input failure was {exc}")
+        else:
+            die(f"input log was accepted ({needle})")
+
+    expect_input_fail(
+        "uinput: unavailable\ncapture: ok events=0 seconds=60\n",
+        "events=0",
+    )
+    expect_input_fail(input_log(0, "uinput: injected"), "events=0")
+    expect_input_fail(input_log(5, "uinput: unavailable"), "expected uinput injection")
+    expect_input_fail(input_log(4, "scan: only"), "expected uinput injection")
+    expect_input_fail(
+        input_log(12, "uinput: injected", tuple(name for name in INJECTED_NAMES if name != "KEY_POWER press")),
+        "KEY_POWER press",
+    )
+    expect_input_fail("uinput: injected\n" + "\n".join(INJECTED_NAMES) + "\n", "no capture event count")
+    assert_input_capture(input_log(12, "uinput: injected"), "a")
+    if capture_event_count("noise events=0\ncapture: ok events=3 seconds=1\n") != 3:
+        die("capture event count did not use the diag line")
     print("self-test ok", flush=True)
 
 
