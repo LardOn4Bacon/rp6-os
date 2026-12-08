@@ -333,6 +333,9 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 # -systemd and no sys-apps/systemd installed leaves it off.
                 # pipewire is the audio path PLATFORM.md asks for.
                 "gui-wm/gamescope -systemd pipewire -sdl -avif -libei -gui -test",
+                # The profile leaves X off. gamescope 3.17.1 requires
+                # wlroots:0.20[libinput,X]. These flags match a Gentoo arm64 binpkg.
+                "gui-libs/wlroots X libinput drm session lcms vulkan x11-backend",
                 "sys-auth/pambase elogind -systemd",
                 "sys-auth/elogind -systemd",
                 "",
