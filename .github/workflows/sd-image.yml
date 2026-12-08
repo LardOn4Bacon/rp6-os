@@ -9,11 +9,11 @@ permissions:
   contents: read
   actions: read
 
-# Native arm64 so the stage's grub-mkimage runs without qemu-user.
-# The stage root and the kernel come from their own workflows; this job
-# downloads those artifacts. qemu-boot then boots that image in
-# qemu-system-aarch64 -M virt. KVM is used when /dev/kvm works; the
-# GitHub arm64 runner otherwise uses TCG.
+# Native arm64. The stage root and the kernel come from their own
+# workflows; this job downloads those artifacts. qemu-boot then starts
+# the kernel named by the image's BLS entry in qemu-system-aarch64 -M
+# virt. KVM is used when /dev/kvm works; the GitHub arm64 runner
+# otherwise uses TCG.
 jobs:
   sd-image:
     runs-on: ubuntu-24.04-arm
@@ -78,10 +78,10 @@ jobs:
       - name: Relative links and blob guard
         run: python3 scripts/check_repo.py
 
-      - name: QEMU and AAVMF
+      - name: QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 zstd
+          sudo apt-get install -y qemu-system-arm zstd
 
       - name: Download the SD image
         uses: actions/download-artifact@v4

@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Boot the phase 1 SD image in QEMU virt and require the OpenRC marker.
 
-The path is the one the card uses: AAVMF, \\EFI\\BOOT\\BOOTAA64.EFI,
-GRUB, the grubenv slot, the kernel EFI stub, OpenRC, then RP6OS_READY
-on the serial console. qemu is not passed -kernel, -dtb, or -append.
-Under virt, GRUB leaves the firmware devicetree in place. The Pocket 6
-DTB stays on the ESP and is not handed to this machine.
+OpenABL 1.2 is not in this VM. The test reads the BLS entries on the
+ESP, picks the one OpenABL would boot, and starts that kernel with
+that command line. qemu is passed -kernel and -append. It is not
+passed -dtb or -initrd: the entries have no initrd, and the Pocket 6
+DTB stays on the ESP. QEMU's own virt devicetree is what the guest
+sees. One extra token, console=ttyAMA0, is appended so the serial log
+has a reader. It is not in the BLS options.
 
-Slot A is the image as built (boot_slot=a). Slot B is a second boot of
-a copy whose grubenv was set to boot_slot=b and boot_counter=0. The
-counter rollback is P1-9; this only checks that slot B reaches the
-marker. KVM is used when /dev/kvm is usable. Otherwise the accelerator
-is TCG.
+The image as built picks slot A, which still has tries left. The guest
+renames that counted entry to rp6os-a.conf. A second boot uses a copy
+whose slot A entry has been renamed to rp6os-a+0-3.conf, which OpenABL
+treats as bad, so the pick is slot B. KVM is used when /dev/kvm is
+usable. Otherwise the accelerator is TCG.
 
-No firmware file is read from the git checkout. AAVMF comes from the
-qemu-efi-aarch64 package on the runner. Nothing here has been run on
-the Pocket 6.
+Nothing here has been run on the Pocket 6.
 """
 
 from __future__ import annotations
@@ -32,30 +32,23 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sd_layout import (  # noqa: E402
+    QEMU_CONSOLE,
     REPO,
     LayoutError,
-    advance_boot,
-    parse_grubenv,
-    render_grubenv,
+    loader_default,
+    parse_entry,
+    pick_filename,
+    qemu_append,
 )
 
-CODE_CANDIDATES = (
-    Path("/usr/share/AAVMF/AAVMF_CODE.fd"),
-    Path("/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"),
-)
-VARS_CANDIDATES = (
-    Path("/usr/share/AAVMF/AAVMF_VARS.fd"),
-    Path("/usr/share/qemu-efi-aarch64/QEMU_VARS.fd"),
-)
 EXCERPT_NEEDLES = (
-    "GNU GRUB",
-    "RP6_GRUB",
     "Linux version",
-    "EFI stub",
+    "Kernel command line",
     "OpenRC",
     "rp6-ready",
     "RP6OS_READY",
     "RP6OS_SLOT",
+    "RP6OS_BLESSED",
     "Kernel panic",
     "not syncing",
     "VFS:",
@@ -134,20 +127,7 @@ def accel_name() -> str:
     return "kvm" if kvm_available() else "tcg"
 
 
-def find_firmware() -> tuple[Path, Path]:
-    code = next((path for path in CODE_CANDIDATES if path.is_file()), None)
-    vars_file = next((path for path in VARS_CANDIDATES if path.is_file()), None)
-    if code is None or vars_file is None:
-        die(
-            "AAVMF firmware is not installed. The runner package is "
-            "qemu-efi-aarch64. This repository does not carry a firmware file."
-        )
-    if "secboot" in code.name or ".ms." in code.name:
-        die(f"refusing secure-boot firmware {code}")
-    return code, vars_file
-
-
-def qemu_command(image: Path, code: Path, vars_file: Path, accel: str) -> list[str]:
+def qemu_command(image: Path, kernel: Path, append: str, accel: str) -> list[str]:
     cpu = "host" if accel == "kvm" else "max"
     return [
         "qemu-system-aarch64",
@@ -166,31 +146,33 @@ def qemu_command(image: Path, code: Path, vars_file: Path, accel: str) -> list[s
         "-serial",
         "stdio",
         "-no-reboot",
-        "-smbios",
-        "type=1,manufacturer=QEMU",
-        "-drive",
-        f"if=pflash,format=raw,unit=0,readonly=on,file={code}",
-        "-drive",
-        f"if=pflash,format=raw,unit=1,file={vars_file}",
+        "-kernel",
+        str(kernel),
+        "-append",
+        append,
         "-drive",
         f"if=none,format=raw,id=disk,file={image},cache=writethrough",
         "-device",
-        "virtio-blk-pci,drive=disk,bootindex=0",
+        "virtio-blk-pci,drive=disk",
     ]
 
 
-def assert_command(cmd: list[str]) -> None:
-    text = " ".join(cmd)
+def assert_command(cmd: list[str], options: str) -> None:
     if cmd[0] != "qemu-system-aarch64":
         die("QEMU binary is not qemu-system-aarch64")
-    for needle in ("virt,acpi=off", "virtio-blk-pci", "type=1,manufacturer=QEMU"):
-        if needle not in text:
-            die(f"QEMU command is missing {needle}")
-    for banned in ("-kernel", "-append", "-initrd", "-dtb", "qcs8550", "fastboot"):
-        if banned in cmd:
+    if "-kernel" not in cmd or "-append" not in cmd:
+        die("QEMU command does not boot the BLS kernel and command line")
+    append = cmd[cmd.index("-append") + 1]
+    if append != qemu_append(options):
+        die(f"QEMU append is {append!r}")
+    if QEMU_CONSOLE not in append.split() or options not in append:
+        die("QEMU append dropped the BLS options or the serial console")
+    text = " ".join(cmd)
+    if "virt,acpi=off" not in text or "virtio-blk-pci" not in text:
+        die("QEMU command lost virt or the disk")
+    for banned in ("-initrd", "-dtb", "-pflash", "qcs8550", "BOOTAA64", "fastboot"):
+        if banned in cmd or banned in text:
             die(f"QEMU command carries {banned}")
-    if any(part.startswith("-dtb") or part.startswith("-kernel") for part in cmd):
-        die("QEMU command bypasses the firmware boot path")
 
 
 def excerpt_of(text: str, limit: int = 80) -> str:
@@ -208,22 +190,26 @@ def tail(text: str, count: int = 40) -> str:
     return "\n".join(lines[-count:])
 
 
-def chain_gap(text: str, slot: str) -> str | None:
+def chain_gap(text: str, slot: str, options: str, blessed: str) -> str | None:
     """What the serial excerpt still has to show, in boot order."""
-    if "RP6_GRUB" not in text and "GNU GRUB" not in text:
-        return "GRUB"
     if "Linux version" not in text:
         return "the kernel"
+    if options not in text:
+        return "the BLS command line"
     if "OpenRC" not in text and "rp6-ready" not in text:
         return "OpenRC"
-    if not saw_marker(text, slot):
+    if not saw_marker(text, slot, blessed):
         return "RP6OS_READY"
     return None
 
 
-def saw_marker(text: str, slot: str) -> bool:
+def saw_marker(text: str, slot: str, blessed: str) -> bool:
     folded = text.replace("\r", "")
-    return "RP6OS_READY" in folded and f"RP6OS_SLOT={slot}" in folded
+    return (
+        "RP6OS_READY" in folded
+        and f"RP6OS_SLOT={slot}" in folded
+        and f"RP6OS_BLESSED={blessed}" in folded
+    )
 
 
 def saw_panic(text: str) -> bool:
@@ -260,14 +246,15 @@ def stop_qemu(proc: subprocess.Popen[bytes]) -> None:
 def boot_until_marker(
     image: Path,
     slot: str,
-    code: Path,
-    vars_file: Path,
+    kernel: Path,
+    options: str,
+    blessed: str,
     accel: str,
     log_path: Path,
     timeout: int,
 ) -> float:
-    cmd = qemu_command(image, code, vars_file, accel)
-    assert_command(cmd)
+    cmd = qemu_command(image, kernel, qemu_append(options), accel)
+    assert_command(cmd, options)
     print(" ".join(cmd), flush=True)
     proc = subprocess.Popen(
         cmd,
@@ -295,7 +282,7 @@ def boot_until_marker(
                 if saw_panic(text):
                     panic = True
                     break
-                if marker_at is None and saw_marker(text, slot):
+                if marker_at is None and saw_marker(text, slot, blessed):
                     marker_at = now
             elif chunk == b"":
                 break
@@ -319,11 +306,11 @@ def boot_until_marker(
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_bytes(bytes(data))
     text = data.decode("utf-8", "replace")
-    if marker_at is None and saw_marker(text, slot):
+    if marker_at is None and saw_marker(text, slot, blessed):
         marker_at = time.monotonic()
     if panic or saw_panic(text):
         die(f"slot {slot} panicked\n{tail(text)}\nlog={log_path}")
-    if marker_at is None or not saw_marker(text, slot):
+    if marker_at is None or not saw_marker(text, slot, blessed):
         die(f"slot {slot} missed RP6OS_READY within {timeout}s\n{tail(text)}\nlog={log_path}")
     return marker_at - start
 
@@ -404,37 +391,71 @@ class Esp:
             self.loop = ""
 
 
-def read_env(image: Path, scratch: Path) -> dict[str, str]:
+def read_entries(image: Path, scratch: Path) -> tuple[str | None, list[tuple[str, dict[str, str]]]]:
     esp = Esp(image, scratch)
     try:
         mount = esp.open(False)
-        return parse_grubenv(find_ci(mount, ["EFI", "BOOT", "grubenv"]).read_bytes())
+        loader = find_ci(mount, ["loader", "loader.conf"]).read_text(encoding="utf-8")
+        directory = find_ci(mount, ["loader", "entries"])
+        entries = []
+        for path in sorted(directory.iterdir()):
+            if not path.is_file() or not path.name.casefold().endswith(".conf"):
+                continue
+            entries.append((path.name, parse_entry(path.name, path.read_text(encoding="utf-8"))))
+        return loader_default(loader), entries
     finally:
         esp.close()
 
 
-def write_env(image: Path, scratch: Path, slot: str, counter: str) -> None:
-    blob = render_grubenv({"boot_slot": slot, "boot_counter": counter})
+def linux_file(mount: Path, linux: str) -> Path:
+    if not linux.startswith("/") or ".." in linux.split("/"):
+        die(f"BLS linux path {linux}")
+    return find_ci(mount, [part for part in linux.strip("/").split("/") if part])
+
+
+def extract_kernel(image: Path, scratch: Path, filename: str, dest: Path) -> tuple[str, str]:
+    """Copy the picked entry's kernel out and return its options and sha256."""
+    esp = Esp(image, scratch)
+    try:
+        mount = esp.open(False)
+        _pattern, entries = _entries_on(mount)
+        chosen = dict(entries)[filename]
+        source = linux_file(mount, chosen["linux"])
+        shutil.copyfile(source, dest)
+        return chosen["options"], sha256_file(source)
+    finally:
+        esp.close()
+
+
+def _entries_on(mount: Path) -> tuple[str | None, list[tuple[str, dict[str, str]]]]:
+    loader = find_ci(mount, ["loader", "loader.conf"]).read_text(encoding="utf-8")
+    directory = find_ci(mount, ["loader", "entries"])
+    entries = []
+    for path in sorted(directory.iterdir()):
+        if not path.is_file() or not path.name.casefold().endswith(".conf"):
+            continue
+        entries.append((path.name, parse_entry(path.name, path.read_text(encoding="utf-8"))))
+    return loader_default(loader), entries
+
+
+def exhaust_slot_a(image: Path, scratch: Path) -> None:
+    """Rename the counted slot A entry to the bad name OpenABL would skip."""
     esp = Esp(image, scratch)
     try:
         mount = esp.open(True)
-        path = find_ci(mount, ["EFI", "BOOT", "grubenv"])
-        path.write_bytes(blob)
-        if parse_grubenv(path.read_bytes()) != {"boot_slot": slot, "boot_counter": counter}:
-            die(f"grubenv readback on {image.name} did not stick")
+        directory = find_ci(mount, ["loader", "entries"])
+        source = find_ci(directory, ["rp6os-a+3.conf"])
+        dest = directory / "rp6os-a+0-3.conf"
+        source.rename(dest)
+        if not dest.is_file() or (directory / "rp6os-a+3.conf").exists():
+            die("exhausting slot A did not stick")
     finally:
         esp.close()
 
 
-def expect_advanced(image: Path, scratch: Path, slot: str, counter: str) -> dict[str, str]:
-    got = read_env(image, scratch)
-    want_slot, want_counter = advance_boot(slot, counter)
-    if got.get("boot_slot") != want_slot or got.get("boot_counter") != want_counter:
-        die(
-            f"grubenv after booting slot {slot} is {got}, "
-            f"want boot_slot={want_slot} boot_counter={want_counter}"
-        )
-    return got
+def entry_names(image: Path, scratch: Path) -> set[str]:
+    _pattern, entries = read_entries(image, scratch)
+    return {name for name, _fields in entries}
 
 
 def check_sha(path: Path) -> None:
@@ -487,27 +508,53 @@ def boot_image(work: Path, src: Path) -> None:
     materialize(src, raw)
     print(f"image_bytes={raw.stat().st_size}", flush=True)
     run(["df", "-h", str(work)])
-    print("copy image for the slot B boot", flush=True)
+    print("copy image for the exhausted-slot boot", flush=True)
     shutil.copyfile(raw, slot_b_image)
-    write_env(slot_b_image, scratch, "b", "0")
-    code, vars_template = find_firmware()
+    pattern_a, entries_a = read_entries(raw, scratch)
+    picked_a = pick_filename(entries_a, pattern_a)
+    if picked_a != "rp6os-a+3.conf":
+        die(f"fresh image picked {picked_a}")
+    options_a = dict(entries_a)[picked_a]["options"]
+    kernel_a = work / "kernel-a"
+    copied_options, kernel_sha = extract_kernel(raw, scratch, picked_a, kernel_a)
+    if copied_options != options_a or sha256_file(kernel_a) != kernel_sha:
+        die("extracted slot A kernel does not match the BLS entry")
+    exhaust_slot_a(slot_b_image, scratch)
+    pattern_b, entries_b = read_entries(slot_b_image, scratch)
+    picked_b = pick_filename(entries_b, pattern_b)
+    if picked_b != "rp6os-b.conf":
+        die(f"exhausted image picked {picked_b}")
+    options_b = dict(entries_b)[picked_b]["options"]
+    kernel_b = work / "kernel-b"
+    copied_b, sha_b = extract_kernel(slot_b_image, scratch, picked_b, kernel_b)
+    if copied_b != options_b or sha256_file(kernel_b) != sha_b:
+        die("extracted slot B kernel does not match the BLS entry")
+    if sha256_file(kernel_a) != sha256_file(kernel_b):
+        die("the two slot kernels differ")
     accel = accel_name()
     print(f"RP6_QEMU_ACCEL={accel}", flush=True)
-    print(f"RP6_QEMU_FIRMWARE={code}", flush=True)
+    print(f"RP6_BLS_PICK_A={picked_a}", flush=True)
+    print(f"RP6_BLS_PICK_B={picked_b}", flush=True)
+    print(f"RP6_BLS_OPTIONS_A={options_a}", flush=True)
+    print(f"RP6_BLS_OPTIONS_B={options_b}", flush=True)
     version = qemu_version()
     limit = timeout_seconds()
-    vars_a = work / "aavmf-vars-a.fd"
-    vars_b = work / "aavmf-vars-b.fd"
-    shutil.copyfile(vars_template, vars_a)
-    shutil.copyfile(vars_template, vars_b)
-    seconds_a = boot_until_marker(raw, "a", code, vars_a, accel, out / "serial-a.log", limit)
-    env_a = expect_advanced(raw, scratch, "a", "0")
-    seconds_b = boot_until_marker(slot_b_image, "b", code, vars_b, accel, out / "serial-b.log", limit)
-    env_b = expect_advanced(slot_b_image, scratch, "b", "0")
+    seconds_a = boot_until_marker(
+        raw, "a", kernel_a, options_a, "rp6os-a.conf", accel, out / "serial-a.log", limit
+    )
+    names_a = entry_names(raw, scratch)
+    if "rp6os-a.conf" not in names_a or "rp6os-a+3.conf" in names_a:
+        die(f"slot A bless left {sorted(names_a)}")
+    seconds_b = boot_until_marker(
+        slot_b_image, "b", kernel_b, options_b, "none", accel, out / "serial-b.log", limit
+    )
+    names_b = entry_names(slot_b_image, scratch)
+    if "rp6os-a+0-3.conf" not in names_b or "rp6os-b.conf" not in names_b:
+        die(f"slot B boot changed the entries to {sorted(names_b)}")
     excerpt_a = excerpt_of((out / "serial-a.log").read_text(encoding="utf-8", errors="replace"))
     excerpt_b = excerpt_of((out / "serial-b.log").read_text(encoding="utf-8", errors="replace"))
-    missing_a = chain_gap(excerpt_a, "a")
-    missing_b = chain_gap(excerpt_b, "b")
+    missing_a = chain_gap(excerpt_a, "a", options_a, "rp6os-a.conf")
+    missing_b = chain_gap(excerpt_b, "b", options_b, "none")
     if missing_a:
         die(f"slot A serial excerpt is missing {missing_a}\n{excerpt_a}")
     if missing_b:
@@ -515,12 +562,16 @@ def boot_image(work: Path, src: Path) -> None:
     rows = [
         ("accel", accel),
         ("qemu", version),
-        ("firmware", str(code)),
         ("machine", "virt,acpi=off"),
         ("slot_a_seconds", f"{seconds_a:.1f}"),
         ("slot_b_seconds", f"{seconds_b:.1f}"),
-        ("slot_a_grubenv", f"boot_slot={env_a['boot_slot']} boot_counter={env_a['boot_counter']}"),
-        ("slot_b_grubenv", f"boot_slot={env_b['boot_slot']} boot_counter={env_b['boot_counter']}"),
+        ("slot_a_entry", picked_a),
+        ("slot_b_entry", picked_b),
+        ("slot_a_options", options_a),
+        ("slot_b_options", options_b),
+        ("slot_a_blessed", "rp6os-a.conf"),
+        ("qemu_console", QEMU_CONSOLE),
+        ("initrd", "absent"),
         ("marker", "RP6OS_READY"),
         ("device_test", "not-run"),
     ]
@@ -536,46 +587,41 @@ def boot_image(work: Path, src: Path) -> None:
 
 def self_test() -> None:
     image = Path("/tmp/rp6-os-sd.img")
-    code = Path("/usr/share/AAVMF/AAVMF_CODE.fd")
-    vars_file = Path("/tmp/aavmf-vars.fd")
-    cmd = qemu_command(image, code, vars_file, "tcg")
-    assert_command(cmd)
+    kernel = Path("/tmp/Image")
+    options = "root=PARTUUID=c3e1a00a-7b24-4f10-8a55-0e51b0e5a00a rootfstype=ext4 rootwait rp6os.slot=a"
+    cmd = qemu_command(image, kernel, qemu_append(options), "tcg")
+    assert_command(cmd, options)
     if "accel=tcg" not in cmd[2] or "max" not in cmd:
         die("TCG command drifted")
-    kvm = qemu_command(image, code, vars_file, "kvm")
+    kvm = qemu_command(image, kernel, qemu_append(options), "kvm")
     if "accel=kvm" not in kvm[2] or "host" not in kvm:
         die("KVM command drifted")
     try:
-        qemu_command(image, code, vars_file, "tcg")
-        bad = cmd + ["-kernel", "/tmp/Image"]
-        assert_command(bad)
+        assert_command(cmd + ["-dtb", "/tmp/board.dtb"], options)
     except Fail:
         pass
     else:
-        die("assert_command accepted -kernel")
-    blob = render_grubenv({"boot_slot": "b", "boot_counter": "0"})
-    if parse_grubenv(blob) != {"boot_slot": "b", "boot_counter": "0"}:
-        die("grubenv render did not round-trip")
-    if advance_boot("b", "0") != ("b", "1"):
-        die("slot B counter step drifted")
+        die("assert_command accepted -dtb")
     sample = "\n".join(
         [
-            "GNU GRUB version 2.12",
-            "RP6_GRUB vendor=QEMU path=firmware slot=a",
             "Linux version 7.4.0-rc6-rp6os (builder@ci)",
+            f"Kernel command line: {options} {QEMU_CONSOLE}",
             "OpenRC 0.64.4 is starting up",
             " * Starting rp6-ready ...",
             "RP6OS_READY",
             "RP6OS_SLOT=a",
+            "RP6OS_BLESSED=rp6os-a.conf",
         ]
     )
     got = excerpt_of(sample).splitlines()
     if got != sample.splitlines():
         die(f"excerpt dropped a boot line: {got}")
-    if not saw_marker(sample, "a") or saw_marker(sample, "b"):
+    if not saw_marker(sample, "a", "rp6os-a.conf") or saw_marker(sample, "b", "none"):
         die("marker check drifted")
-    if chain_gap(sample, "a") is not None or chain_gap(sample, "b") != "RP6OS_READY":
+    if chain_gap(sample, "a", options, "rp6os-a.conf") is not None:
         die("chain check drifted")
+    if chain_gap(sample, "b", options, "none") != "RP6OS_READY":
+        die("chain check missed a wrong slot")
     ready = (REPO / "boot" / "rp6-ready.initd").read_text(encoding="utf-8")
     if ready.find("poweroff") < ready.find("RP6OS_READY"):
         die("ready service powers off before the marker")

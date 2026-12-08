@@ -2,8 +2,12 @@
 # Default-runlevel marker. CI reads RP6OS_READY from the serial console.
 # The Pocket 6 stays up. QEMU virt is powered off after the marker so
 # the runner can finish; that branch matches the virt devicetree only.
+#
+# OpenABL 1.2 counts a boot by renaming loader/entries/name+LEFT.conf
+# before it starts the kernel. This service removes that suffix once
+# the slot has reached userspace. A name with no '+' is already blessed.
 
-description="Print the rp6-os ready marker"
+description="Print the rp6-os ready marker and bless the booted slot"
 
 depend() {
 	# rp6-session returns before this starts. On the stage image that is
@@ -21,13 +25,59 @@ rp6_qemu_virt() {
 	tr '\0' '\n' < "$compat" | grep -a -qx 'linux,dummy-virt'
 }
 
+bless_slot() {
+	blessed=unmounted
+	case "$slot" in
+	a|b) ;;
+	*)
+		blessed=bad-slot
+		return 0
+		;;
+	esac
+	if ! mountpoint -q /boot/efi; then
+		mount /boot/efi || return 0
+	fi
+	dir=/boot/efi/loader/entries
+	blessed=none
+	if [ ! -d "$dir" ]; then
+		return 0
+	fi
+	found=
+	for file in "$dir"/rp6os-"$slot"+*.conf; do
+		if [ ! -f "$file" ]; then
+			continue
+		fi
+		if [ -n "$found" ]; then
+			blessed=ambiguous
+			return 0
+		fi
+		found=$file
+	done
+	if [ -z "$found" ]; then
+		return 0
+	fi
+	dest=$dir/rp6os-$slot.conf
+	if [ -e "$dest" ]; then
+		blessed=conflict
+		return 0
+	fi
+	mv "$found" "$dest" || {
+		blessed=rename-failed
+		return 0
+	}
+	sync
+	blessed=rp6os-$slot.conf
+}
+
 start() {
 	slot=unknown
 	if [ -s /etc/rp6-os-slot ]; then
 		read -r slot < /etc/rp6-os-slot
 	fi
+	bless_slot
 	printf 'RP6OS_READY\n' > /dev/console
 	printf 'RP6OS_SLOT=%s\n' "$slot" > /dev/console
+	printf 'RP6OS_BLESSED=%s\n' "$blessed" > /dev/console
 	if rp6_qemu_virt; then
 		sync
 		sleep 1

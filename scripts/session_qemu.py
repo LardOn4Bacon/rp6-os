@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Boot a root with gamescope in QEMU virt and require RP6OS_SESSION_LAUNCH.
 
-This is not the SD card's firmware path. scripts/qemu_boot.py still boots
-that image through AAVMF and GRUB and looks for RP6OS_READY. Here the
+This is not the SD card's OpenABL path. scripts/qemu_boot.py reads the
+BLS entries on that image and boots the same kernel and command line,
+looking for RP6OS_READY. Here the
 kernel Image is passed to qemu-system-aarch64 -kernel because the proof
 is the OpenRC session, not the bootloader. The accelerator is KVM when
 /dev/kvm works and TCG otherwise. GitHub's arm64 runner has no kvm, so
