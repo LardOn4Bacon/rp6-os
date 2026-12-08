@@ -246,6 +246,30 @@ def already_packaged(root: Path, cpv: str) -> bool:
     return False
 
 
+def cpv_from_pretend_line(line: str) -> str | None:
+    """CPV from one emerge --pretend line.
+
+    A binary line appends the binpkg build id, so pciutils-3.15.0 is shown
+    as pciutils-3.15.0-1 and libepoxy-1.5.10-r3 as libepoxy-1.5.10-r3-9.
+    The vdb directory does not include that id. Leaving it on makes the
+    republish set miss every package that was installed from Gentoo's
+    binhost, including pciutils.
+    """
+    if "]" not in line or "/" not in line:
+        return None
+    token = line.split("]", 1)[-1].strip().split()
+    if not token:
+        return None
+    cpv = token[0].split("::", 1)[0].split(":", 1)[0]
+    if "/" not in cpv or " " in cpv:
+        return None
+    if "[binary" in line:
+        head, sep, tail = cpv.rpartition("-")
+        if sep and tail.isdigit() and "/" in head:
+            cpv = head
+    return cpv
+
+
 def runtime_cpvs(root: Path, wanted: list[str]) -> set[str]:
     """CPVs emerge would install for the atoms, without build dependencies."""
     script = (
@@ -257,13 +281,8 @@ def runtime_cpvs(root: Path, wanted: list[str]) -> set[str]:
         die(f"emerge --pretend failed\n{proc.stdout}\n{proc.stderr}")
     found: set[str] = set()
     for line in proc.stdout.splitlines():
-        if "]" not in line or "/" not in line:
-            continue
-        token = line.split("]", 1)[-1].strip().split()
-        if not token:
-            continue
-        cpv = token[0].split("::", 1)[0].split(":", 1)[0]
-        if "/" in cpv and " " not in cpv:
+        cpv = cpv_from_pretend_line(line)
+        if cpv:
             found.add(cpv)
     if not found:
         die("emerge --pretend listed no packages")
@@ -811,6 +830,36 @@ def self_test() -> None:
     assert graph_problem("These are the packages that would be merged, in order:\n") is None
     assert graph_problem("slot conflict: media-libs/libdisplay-info") == "slot conflict"
     assert graph_problem("The following USE changes are necessary to proceed:") == "necessary to proceed"
+    assert (
+        cpv_from_pretend_line(
+            "[binary  N g   ] sys-apps/pciutils-3.15.0-1::gentoo  USE=\"kmod\" 190 KiB"
+        )
+        == "sys-apps/pciutils-3.15.0"
+    )
+    assert (
+        cpv_from_pretend_line(
+            "[binary  N g   ] media-libs/libepoxy-1.5.10-r3-9::gentoo  USE=\"X\" 330 KiB"
+        )
+        == "media-libs/libepoxy-1.5.10-r3"
+    )
+    assert (
+        cpv_from_pretend_line(
+            "[ebuild  N     ] x11-libs/libXfont2-2.0.10::gentoo  USE=\"bzip2\" 468 KiB"
+        )
+        == "x11-libs/libXfont2-2.0.10"
+    )
+    assert (
+        cpv_from_pretend_line(
+            "[ebuild   R    ] sys-auth/pambase-20251104-r1::gentoo  USE=\"elogind*\""
+        )
+        == "sys-auth/pambase-20251104-r1"
+    )
+    assert (
+        cpv_from_pretend_line(
+            "[binary  N g   ] llvm-core/clang-linker-config-23-1:23::gentoo  USE=\"-default-lld\" 20 KiB"
+        )
+        == "llvm-core/clang-linker-config-23"
+    )
     sample = "CPV: app-editors/nano-9.3\nUSE: ncurses nls\n\nCPV: media-libs/mesa-26.2.7\nUSE: vulkan\n"
     assert use_for(sample, "app-editors/nano-9.3") == "ncurses nls"
     assert use_for(sample, "missing") == ""
