@@ -288,7 +288,9 @@ def boot_until_marker(
                     marker_at = now
             elif chunk == b"":
                 break
-            if marker_at is not None and now - marker_at > 90:
+            # The marker is printed after rp6-diag has flushed. This
+            # window is only the unmount and poweroff.
+            if marker_at is not None and now - marker_at > 120:
                 break
             if marker_at is None and now - start > timeout:
                 break
@@ -460,6 +462,116 @@ def entry_names(image: Path, scratch: Path) -> set[str]:
     return {name for name, _fields in entries}
 
 
+DIAG_PROMPT = (
+    "press every button once, move both sticks fully, "
+    "pull both triggers, press both rear paddles"
+)
+DIAG_FILES = (
+    "dmesg.txt",
+    "cmdline.txt",
+    "bls.txt",
+    "cpuinfo.txt",
+    "meminfo.txt",
+    "uname.txt",
+    "drm.txt",
+    "firmware.txt",
+    "lsmod.txt",
+    "input-devices.txt",
+    "battery.txt",
+    "thermal.txt",
+    "fan.txt",
+    "rfkill.txt",
+    "network.txt",
+    "input.txt",
+    "session-gamescope.txt",
+)
+INJECTED_NAMES = (
+    "KEY_VOLUMEUP press",
+    "KEY_VOLUMEDOWN press",
+    "KEY_POWER press",
+    "BTN_Z press",
+    "BTN_C press",
+    "BTN_SOUTH press",
+    "ABS_X -1024",
+    "ABS_X 1024",
+    "ABS_Z 1023",
+    "ABS_RZ 1023",
+)
+
+
+def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str:
+    """The FAT folder the owner would zip. QEMU virt has no gamepad."""
+    esp = Esp(image, scratch)
+    try:
+        mount = esp.open(False)
+        loader = find_ci(mount, ["loader", "entries"])
+        for path in loader.iterdir():
+            if path.name.startswith("rp6os-logs"):
+                die(f"slot {slot} wrote a log inside loader/entries")
+            if path.is_file() and path.name.endswith(".conf"):
+                body = path.read_text(encoding="utf-8", errors="replace")
+                if "options " not in body or "rp6os.slot=" not in body:
+                    die(f"slot {slot} BLS entry {path.name} lost its options")
+        root = mount / "rp6os-logs"
+        if not root.is_dir():
+            die(f"slot {slot} FAT has no rp6os-logs")
+        boots = [
+            child
+            for child in root.iterdir()
+            if child.is_dir() and child.name.endswith(f"-{slot}") and child.name.split("-", 1)[0].isdigit()
+        ]
+        if len(boots) != 1:
+            die(f"slot {slot} boot folders are {[path.name for path in boots]}")
+        boot = boots[0]
+        missing = [name for name in DIAG_FILES if not (boot / name).is_file() or (boot / name).stat().st_size == 0]
+        if missing:
+            die(f"slot {slot} log {boot.name} is missing {missing}")
+        text = (boot / "input.txt").read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        if not lines or lines[0] != DIAG_PROMPT:
+            die(f"slot {slot} input prompt is {lines[:1]!r}")
+        # QEMU virt has no rsinput gamepad. It does have a gpio-keys node,
+        # so the capture must succeed with or without that device.
+        for needle in ("scan: no rsinput gamepad", "capture: ok"):
+            if needle not in text:
+                die(f"slot {slot} input log missing {needle}\n{text[-1500:]}")
+        if "Traceback" in text or "capture: error" in text:
+            die(f"slot {slot} input capture failed\n{text[-2000:]}")
+        if "uinput: injected" in text:
+            absent = [needle for needle in INJECTED_NAMES if needle not in text]
+            if absent:
+                die(f"slot {slot} injected events missing {absent}\n{text[-2000:]}")
+        elif "uinput: unavailable" not in text:
+            die(f"slot {slot} input log did not say whether uinput ran\n{text[-1500:]}")
+        bls = (boot / "bls.txt").read_text(encoding="utf-8", errors="replace")
+        cmdline = (boot / "cmdline.txt").read_text(encoding="utf-8", errors="replace")
+        if f"slot={slot}" not in bls or f"rp6os.slot={slot}" not in cmdline:
+            die(f"slot {slot} early log lost the slot\n{bls}\n{cmdline}")
+        battery = (boot / "battery.txt").read_text(encoding="utf-8", errors="replace")
+        if not battery.startswith("boot ") or "flush " not in battery:
+            die(f"slot {slot} battery log is incomplete\n{battery}")
+        network = (boot / "network.txt").read_text(encoding="utf-8", errors="replace")
+        if "wlan present:" not in network:
+            die(f"slot {slot} network log has no wlan line")
+        total = 0
+        for path in root.rglob("*"):
+            if path.is_file():
+                total += path.stat().st_size
+        if total > 6 * 1024 * 1024:
+            die(f"slot {slot} rp6os-logs is {total} bytes")
+        dest = out_dir / f"diag-{slot}"
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True)
+        for path in boot.iterdir():
+            if path.is_file():
+                shutil.copyfile(path, dest / path.name)
+        print(f"RP6_DIAG_{slot.upper()}={boot.name} bytes={total}", flush=True)
+        return text
+    finally:
+        esp.close()
+
+
 def check_sha(path: Path) -> None:
     sidecar = Path(str(path) + ".sha256")
     if not sidecar.is_file():
@@ -547,12 +659,14 @@ def boot_image(work: Path, src: Path) -> None:
     names_a = entry_names(raw, scratch)
     if "rp6os-a.conf" not in names_a or "rp6os-a+3.conf" in names_a:
         die(f"slot A bless left {sorted(names_a)}")
+    diag_a = check_diag_logs(raw, scratch, "a", out)
     seconds_b = boot_until_marker(
         slot_b_image, "b", kernel_b, options_b, "none", accel, out / "serial-b.log", limit
     )
     names_b = entry_names(slot_b_image, scratch)
     if "rp6os-a+0-3.conf" not in names_b or "rp6os-b.conf" not in names_b:
         die(f"slot B boot changed the entries to {sorted(names_b)}")
+    diag_b = check_diag_logs(slot_b_image, scratch, "b", out)
     excerpt_a = excerpt_of((out / "serial-a.log").read_text(encoding="utf-8", errors="replace"))
     excerpt_b = excerpt_of((out / "serial-b.log").read_text(encoding="utf-8", errors="replace"))
     missing_a = chain_gap(excerpt_a, "a", options_a, "rp6os-a.conf")
@@ -575,11 +689,14 @@ def boot_image(work: Path, src: Path) -> None:
         ("qemu_console", QEMU_CONSOLE),
         ("initrd", "absent"),
         ("marker", "RP6OS_READY"),
+        ("diag", "rp6os-logs"),
         ("device_test", "not-run"),
     ]
     summary = "".join(f"{key}={value}\n" for key, value in rows)
     summary += "RP6_QEMU_EXCERPT_A_BEGIN\n" + excerpt_a + "\nRP6_QEMU_EXCERPT_A_END\n"
     summary += "RP6_QEMU_EXCERPT_B_BEGIN\n" + excerpt_b + "\nRP6_QEMU_EXCERPT_B_END\n"
+    summary += "RP6_DIAG_INPUT_A_BEGIN\n" + diag_a + "RP6_DIAG_INPUT_A_END\n"
+    summary += "RP6_DIAG_INPUT_B_BEGIN\n" + diag_b + "RP6_DIAG_INPUT_B_END\n"
     (out / "qemu-boot.txt").write_text(summary, encoding="utf-8")
     print("RP6_QEMU_BEGIN", flush=True)
     print(summary, end="", flush=True)
@@ -629,6 +746,11 @@ def self_test() -> None:
         die("ready service powers off before the marker")
     if "linux,dummy-virt" not in ready:
         die("ready service would power off a non-virt machine")
+    ready_body = ready.split("start()", 1)[1]
+    if ready_body.find("wait_diag") < 0 or ready_body.find("wait_diag") > ready_body.find("RP6OS_READY"):
+        die("ready service does not wait for the diag log before the marker")
+    if "/run/rp6-diag/capture-done" not in ready:
+        die("ready service does not look for the diag flush flag")
     print("self-test ok", flush=True)
 
 

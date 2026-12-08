@@ -1,0 +1,989 @@
+#!/usr/bin/env python3
+"""Write a plain-text boot log onto the RP6-ESP FAT partition.
+
+OpenRC starts this from the boot runlevel, before rp6-session. The early
+command writes dmesg, the kernel command line, and the slot before
+gamescope is started, so a session that hangs still leaves a folder.
+The daemon then records input for the button test and copies session
+logs out a few times. Shutdown flushes once more and the init script
+unmounts.
+
+The only directory this writes is /boot/efi/rp6os-logs. It does not
+rename Boot Loader Specification entries. rp6-ready is the only writer
+that does that. It mounts by the FAT label RP6-ESP and does not open
+any other disk. Nothing here has been run on the Pocket 6.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ESP_LABEL = "RP6-ESP"
+MOUNT = Path("/boot/efi")
+LOG_NAME = "rp6os-logs"
+RUN_DIR = Path("/run/rp6-diag")
+KEEP_BOOTS = 5
+MAX_FILE = 160 * 1024
+MAX_TREE = 4 * 1024 * 1024
+CAPTURE_MIN_SECONDS = 60
+# The first-test steps wait three minutes from power-on and then press
+# buttons. Stay open until the guest has been up for four minutes, and
+# always at least CAPTURE_MIN_SECONDS after the session starts, so that
+# test still lands in the file.
+CAPTURE_UNTIL_UPTIME = 240
+PROMPT = (
+    "press every button once, move both sticks fully, "
+    "pull both triggers, press both rear paddles"
+)
+BOOT_DIR_RE = re.compile(r"^(\d+)-([ab])$")
+
+EV_SYN = 0
+EV_KEY = 1
+EV_REL = 2
+EV_ABS = 3
+SYN_REPORT = 0
+ABS_X = 0x00
+ABS_Y = 0x01
+ABS_Z = 0x02
+ABS_RX = 0x03
+ABS_RY = 0x04
+ABS_RZ = 0x05
+KEY_VOLUMEDOWN = 114
+KEY_VOLUMEUP = 115
+KEY_POWER = 116
+BTN_SOUTH = 0x130
+BTN_EAST = 0x131
+BTN_C = 0x132
+BTN_NORTH = 0x133
+BTN_WEST = 0x134
+BTN_Z = 0x135
+BTN_TL = 0x136
+BTN_TR = 0x137
+BTN_SELECT = 0x13A
+BTN_START = 0x13B
+BTN_MODE = 0x13C
+BTN_THUMBL = 0x13D
+BTN_THUMBR = 0x13E
+BTN_DPAD_UP = 0x220
+BTN_DPAD_DOWN = 0x221
+BTN_DPAD_LEFT = 0x222
+BTN_DPAD_RIGHT = 0x223
+
+EVENT = struct.Struct("<qqHHi")
+
+# _IO / _IOW from asm-generic/ioctl.h, type 'U'. Sizes match
+# struct uinput_setup (92) and struct uinput_abs_setup (28) on aarch64
+# and x86_64: input_id is 8 bytes, the name is 80, ff_effects_max is 4,
+# and uinput_abs_setup is a u16, a pad, and six s32.
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503
+UI_ABS_SETUP = 0x401C5504
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_SET_ABSBIT = 0x40045567
+
+KEY_NAMES = {
+    113: "KEY_MUTE",
+    KEY_VOLUMEDOWN: "KEY_VOLUMEDOWN",
+    KEY_VOLUMEUP: "KEY_VOLUMEUP",
+    KEY_POWER: "KEY_POWER",
+    158: "KEY_BACK",
+    172: "KEY_HOMEPAGE",
+    BTN_SOUTH: "BTN_SOUTH",
+    BTN_EAST: "BTN_EAST",
+    BTN_C: "BTN_C",
+    BTN_NORTH: "BTN_NORTH",
+    BTN_WEST: "BTN_WEST",
+    BTN_Z: "BTN_Z",
+    BTN_TL: "BTN_TL",
+    BTN_TR: "BTN_TR",
+    0x138: "BTN_TL2",
+    0x139: "BTN_TR2",
+    BTN_SELECT: "BTN_SELECT",
+    BTN_START: "BTN_START",
+    BTN_MODE: "BTN_MODE",
+    BTN_THUMBL: "BTN_THUMBL",
+    BTN_THUMBR: "BTN_THUMBR",
+    0x116: "BTN_BACK",
+    BTN_DPAD_UP: "BTN_DPAD_UP",
+    BTN_DPAD_DOWN: "BTN_DPAD_DOWN",
+    BTN_DPAD_LEFT: "BTN_DPAD_LEFT",
+    BTN_DPAD_RIGHT: "BTN_DPAD_RIGHT",
+}
+ABS_NAMES = {
+    ABS_X: "ABS_X",
+    ABS_Y: "ABS_Y",
+    ABS_Z: "ABS_Z",
+    ABS_RX: "ABS_RX",
+    ABS_RY: "ABS_RY",
+    ABS_RZ: "ABS_RZ",
+    0x09: "ABS_GAS",
+    0x0A: "ABS_BRAKE",
+    0x10: "ABS_HAT0X",
+    0x11: "ABS_HAT0Y",
+}
+SYN_NAMES = {0: "SYN_REPORT", 1: "SYN_CONFIG", 2: "SYN_MT_REPORT", 3: "SYN_DROPPED"}
+GAMEPAD_NAMES = {"RetroidPocket Gamepad", "RSInput Gamepad", "AYN Odin2 Gamepad"}
+STEAM_LOG_DIRS = (
+    Path("/home/gamer/.local/share/Steam/logs"),
+    Path("/home/gamer/.steam/steam/logs"),
+    Path("/home/gamer/.steam/logs"),
+)
+SESSION_LOG = Path("/run/rp6/session.log")
+SESSION_STARTED = Path("/run/rp6/session.started")
+
+_released = False
+_stop = False
+
+
+def console(line: str) -> None:
+    try:
+        fd = os.open("/dev/console", os.O_WRONLY | os.O_NOCTTY)
+    except OSError:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+        return
+    try:
+        os.write(fd, (line + "\n").encode("utf-8", "replace"))
+    finally:
+        os.close(fd)
+
+
+def read_text(path: Path, limit: int = 4096) -> str:
+    try:
+        data = path.read_bytes()[:limit]
+    except OSError:
+        return ""
+    if b"\x00" in data:
+        return ""
+    return data.decode("utf-8", "replace").strip()
+
+
+def qemu_virt() -> bool:
+    path = Path("/sys/firmware/devicetree/base/compatible")
+    try:
+        blob = path.read_bytes()
+    except OSError:
+        return False
+    return b"linux,dummy-virt" in blob.split(b"\0")
+
+
+def mountpoint(path: Path) -> bool:
+    proc = subprocess.run(["mountpoint", "-q", str(path)], check=False)
+    return proc.returncode == 0
+
+
+def mount_esp() -> str:
+    """Mount the card's FAT volume, or remount it synchronous.
+
+    findfs by label is the whole device check. No other disk is opened.
+    """
+    MOUNT.mkdir(parents=True, exist_ok=True)
+    if mountpoint(MOUNT):
+        subprocess.run(["mount", "-o", "remount,sync,flush", str(MOUNT)], check=False)
+        return "remounted"
+    found = subprocess.run(
+        ["findfs", f"LABEL={ESP_LABEL}"],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    device = (found.stdout or "").strip()
+    if found.returncode != 0 or not device.startswith("/dev/"):
+        return "absent"
+    for options in ("sync,flush,umask=0077", "sync,umask=0077"):
+        result = subprocess.run(
+            ["mount", "-t", "vfat", "-o", options, device, str(MOUNT)],
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+        if result.returncode == 0:
+            return "mounted"
+    console("RP6OS_DIAG_MOUNT_FAIL")
+    return "fail"
+
+
+def umount_esp() -> None:
+    if not mountpoint(MOUNT):
+        return
+    os.sync()
+    subprocess.run(["umount", str(MOUNT)], check=False)
+
+
+def log_root() -> Path:
+    return MOUNT / LOG_NAME
+
+
+def inside_log(root: Path, path: Path) -> bool:
+    root_r = root.resolve()
+    path_r = path.resolve()
+    return path_r == root_r or root_r in path_r.parents
+
+
+def assert_inside(root: Path, path: Path) -> None:
+    if not inside_log(root, path):
+        raise RuntimeError(f"refusing to write {path}")
+    if "loader" in path.parts:
+        raise RuntimeError(f"refusing to write a BLS path {path}")
+
+
+def write_file(root: Path, path: Path, data: bytes) -> None:
+    assert_inside(root, path)
+    if len(data) > MAX_FILE:
+        data = data[-MAX_FILE:]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    assert_inside(root, tmp)
+    with tmp.open("wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def write_text(root: Path, path: Path, text: str) -> None:
+    write_file(root, path, text.encode("utf-8", "replace"))
+
+
+def tree_size(root: Path) -> int:
+    total = 0
+    if not root.exists():
+        return 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            try:
+                total += (Path(dirpath) / name).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def boot_dirs(root: Path) -> list[tuple[int, Path]]:
+    found: list[tuple[int, Path]] = []
+    if not root.is_dir():
+        return found
+    for child in root.iterdir():
+        match = BOOT_DIR_RE.fullmatch(child.name)
+        if match and child.is_dir():
+            found.append((int(match.group(1)), child))
+    found.sort()
+    return found
+
+
+def next_number(root: Path) -> int:
+    found = boot_dirs(root)
+    if not found:
+        return 1
+    return found[-1][0] + 1
+
+
+def prune_boots(root: Path, keep: int = KEEP_BOOTS, max_bytes: int = MAX_TREE) -> list[str]:
+    """Drop the oldest numbered boot folders. Never touch loader/."""
+    removed: list[str] = []
+    for child in list(root.iterdir()) if root.is_dir() else []:
+        if child.is_file() and child.name.endswith(".tmp"):
+            if inside_log(root, child):
+                child.unlink()
+                removed.append(child.name)
+    while True:
+        found = boot_dirs(root)
+        over_count = len(found) > keep
+        over_size = tree_size(root) > max_bytes and len(found) > 1
+        if not over_count and not over_size:
+            break
+        _number, path = found[0]
+        shutil.rmtree(path)
+        removed.append(path.name)
+    return removed
+
+
+def slot_name() -> str:
+    match = re.search(r"(?:^|\s)rp6os\.slot=([ab])(?:\s|$)", read_text(Path("/proc/cmdline"), 8192))
+    if match:
+        return match.group(1)
+    text = read_text(Path("/etc/rp6-os-slot"), 16)
+    if text in {"a", "b"}:
+        return text
+    return "a"
+
+
+def uptime_seconds() -> float:
+    try:
+        return float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def command_output(cmd: list[str], limit: int = MAX_FILE) -> str:
+    try:
+        proc = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"{cmd[0]}: {exc}\n"
+    text = proc.stdout or ""
+    if proc.returncode != 0 and proc.stderr:
+        text += proc.stderr
+    if len(text.encode("utf-8", "replace")) > limit:
+        text = text.encode("utf-8", "replace")[-limit:].decode("utf-8", "replace")
+    return text if text.endswith("\n") or not text else text + "\n"
+
+
+def dmesg_text() -> str:
+    return command_output(["dmesg"])
+
+
+def firmware_text(dmesg: str) -> str:
+    lines = []
+    for raw in dmesg.splitlines():
+        folded = raw.casefold()
+        if "firmware" in folded or "failed to load" in folded:
+            lines.append(raw)
+    if not lines:
+        return "firmware-load-failures: none\n"
+    body = "\n".join(lines[-400:])
+    return body + "\n"
+
+
+def bls_text(slot: str) -> str:
+    """Read the entries. This function does not open them for writing."""
+    lines = [
+        f"slot={slot}",
+        "untested on device",
+        "cmdline=" + read_text(Path("/proc/cmdline"), 8192),
+    ]
+    loader = MOUNT / "loader" / "loader.conf"
+    if loader.is_file():
+        lines.append("loader.conf:")
+        lines.append(read_text(loader, 4096))
+    entries = MOUNT / "loader" / "entries"
+    chosen: list[Path] = []
+    if entries.is_dir():
+        for path in sorted(entries.iterdir()):
+            if path.is_file() and path.name.startswith(f"rp6os-{slot}") and path.name.endswith(".conf"):
+                chosen.append(path)
+    if not chosen:
+        lines.append(f"chosen: none for slot {slot}")
+    else:
+        lines.append("chosen: " + " ".join(path.name for path in chosen))
+        for path in chosen:
+            lines.append(f"--- {path.name}")
+            lines.append(read_text(path, 8192))
+    return "\n".join(lines) + "\n"
+
+
+def sysfs_lines(root: Path, names: tuple[str, ...], limit: int = 80) -> str:
+    if not root.is_dir():
+        return f"{root}: absent\n"
+    lines: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in {"power", "subsystem", "device", "driver", "firmware_node"})
+        for name in sorted(filenames):
+            if name not in names:
+                continue
+            path = Path(dirpath) / name
+            text = read_text(path, 512)
+            if not text:
+                continue
+            lines.append(f"{path.relative_to(root)}: {text.replace(chr(10), ' | ')}")
+            if len(lines) >= limit:
+                break
+        if len(lines) >= limit:
+            break
+    if not lines:
+        return f"{root.name}: none\n"
+    return "\n".join(lines) + "\n"
+
+
+def drm_text() -> str:
+    root = Path("/sys/class/drm")
+    body = sysfs_lines(root, ("status", "enabled", "modes", "dpms", "connector_id"))
+    modetest = shutil.which("modetest")
+    if not modetest:
+        return body + "modetest: absent\n"
+    try:
+        proc = subprocess.run(
+            [modetest, "-c"],
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=8,
+        )
+    except subprocess.TimeoutExpired:
+        return body + "modetest: timeout\n"
+    extra = (proc.stdout or "") + (proc.stderr or "")
+    if len(extra) > 32 * 1024:
+        extra = extra[-32 * 1024 :]
+    return body + "modetest:\n" + extra
+
+
+def battery_sample() -> str:
+    root = Path("/sys/class/power_supply")
+    if not root.is_dir():
+        return "capacity=none"
+    parts: list[str] = []
+    for supply in sorted(root.iterdir()):
+        kind = read_text(supply / "type", 64)
+        if kind.casefold() != "battery":
+            continue
+        capacity = read_text(supply / "capacity", 32) or "none"
+        status = read_text(supply / "status", 32) or "none"
+        voltage = read_text(supply / "voltage_now", 32) or "none"
+        parts.append(f"{supply.name} capacity={capacity} status={status} voltage_uv={voltage}")
+    if not parts:
+        return "capacity=none"
+    return "; ".join(parts)
+
+
+def append_battery(root: Path, boot: Path, tag: str) -> None:
+    path = boot / "battery.txt"
+    previous = ""
+    if path.is_file():
+        try:
+            previous = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            previous = ""
+    if previous and not previous.endswith("\n"):
+        previous += "\n"
+    line = f"{tag} {battery_sample()}\n"
+    write_text(root, path, previous + line)
+
+
+def network_text() -> str:
+    root = Path("/sys/class/net")
+    lines: list[str] = []
+    wlan = False
+    if root.is_dir():
+        for iface in sorted(root.iterdir()):
+            name = iface.name
+            wireless = (iface / "wireless").exists() or (iface / "phy80211").exists()
+            if name.startswith(("wlan", "wlp", "wl")) or wireless:
+                wlan = True
+            address = read_text(iface / "address", 64) or "-"
+            state = read_text(iface / "operstate", 32) or "-"
+            lines.append(f"{name} address={address} operstate={state}")
+    head = f"wlan present: {'yes' if wlan else 'no'}\n"
+    if not lines:
+        return head + "interfaces: none\n"
+    return head + "\n".join(lines) + "\n"
+
+
+def hardware_snapshot(root: Path, boot: Path, slot: str) -> None:
+    dmesg = dmesg_text()
+    write_text(root, boot / "dmesg.txt", dmesg)
+    write_text(root, boot / "cmdline.txt", read_text(Path("/proc/cmdline"), 8192) + "\n")
+    write_text(root, boot / "bls.txt", bls_text(slot))
+    write_text(root, boot / "cpuinfo.txt", command_output(["cat", "/proc/cpuinfo"]))
+    write_text(root, boot / "meminfo.txt", command_output(["cat", "/proc/meminfo"]))
+    write_text(root, boot / "uname.txt", command_output(["uname", "-a"]))
+    write_text(root, boot / "drm.txt", drm_text())
+    write_text(root, boot / "firmware.txt", firmware_text(dmesg))
+    modules = command_output(["lsmod"])
+    if modules.startswith("lsmod:"):
+        modules = command_output(["cat", "/proc/modules"])
+    write_text(root, boot / "lsmod.txt", modules)
+    write_text(root, boot / "input-devices.txt", command_output(["cat", "/proc/bus/input/devices"]))
+    write_text(root, boot / "thermal.txt", sysfs_lines(Path("/sys/class/thermal"), ("type", "temp", "cur_state", "max_state")))
+    write_text(
+        root,
+        boot / "fan.txt",
+        sysfs_lines(Path("/sys/class/hwmon"), ("name", "fan1_input", "fan2_input", "pwm1", "pwm1_enable"))
+        + sysfs_lines(Path("/sys/class/thermal"), ("type", "cur_state")),
+    )
+    write_text(root, boot / "rfkill.txt", sysfs_lines(Path("/sys/class/rfkill"), ("name", "type", "state", "hard", "soft")))
+    write_text(root, boot / "network.txt", network_text())
+    append_battery(root, boot, "boot")
+
+
+def tail_copy(root: Path, boot: Path, source: Path, dest_name: str) -> None:
+    if not source.is_file():
+        write_text(root, boot / dest_name, f"{source}: absent\n")
+        return
+    try:
+        data = source.read_bytes()
+    except OSError as exc:
+        write_text(root, boot / dest_name, f"{source}: {exc}\n")
+        return
+    write_file(root, boot / dest_name, data)
+
+
+def flush_session(root: Path, boot: Path, tag: str) -> None:
+    append_battery(root, boot, tag)
+    tail_copy(root, boot, SESSION_LOG, "session-gamescope.txt")
+    written = 0
+    notes: list[str] = []
+    for directory in STEAM_LOG_DIRS:
+        if not directory.is_dir():
+            notes.append(f"{directory}: absent")
+            continue
+        files = sorted(
+            path
+            for path in directory.iterdir()
+            if path.is_file() and path.suffix.lower() in {".txt", ".log"}
+        )
+        if not files:
+            notes.append(f"{directory}: empty")
+        for path in files[:8]:
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", path.name)[:80]
+            tail_copy(root, boot, path, f"session-steam-{safe}")
+            written += 1
+    if written == 0:
+        write_text(root, boot / "session-steam.txt", "\n".join(notes) + "\n")
+    dmesg = dmesg_text()
+    write_text(root, boot / "dmesg.txt", dmesg)
+    write_text(root, boot / "firmware.txt", firmware_text(dmesg))
+    os.sync()
+
+
+def bit_is_set(text: str, bit: int) -> bool:
+    words = text.split()
+    if not words:
+        return False
+    width = 64 if any(len(word) > 8 for word in words) else 32
+    try:
+        values = [int(word, 16) for word in reversed(words)]
+    except ValueError:
+        return False
+    index = bit // width
+    if index >= len(values):
+        return False
+    return bool(values[index] & (1 << (bit % width)))
+
+
+def driver_name(event: Path) -> str:
+    link = event / "device" / "device" / "driver"
+    try:
+        return os.path.basename(os.readlink(link))
+    except OSError:
+        return ""
+
+
+def device_kind(name: str, phys: str, driver: str, keybits: str) -> str | None:
+    blob = f"{name} {phys} {driver}".casefold()
+    if "rsinput" in blob or name in GAMEPAD_NAMES:
+        return "rsinput"
+    if "gpio-keys" in blob or "gpio_keys" in blob:
+        return "gpio-keys"
+    if any(bit_is_set(keybits, code) for code in (KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_POWER)):
+        return "power"
+    return None
+
+
+def input_nodes() -> list[tuple[str, str, Path]]:
+    root = Path("/sys/class/input")
+    found: list[tuple[str, str, Path]] = []
+    if not root.is_dir():
+        return found
+    for event in sorted(root.glob("event*")):
+        name = read_text(event / "device" / "name", 128)
+        phys = read_text(event / "device" / "phys", 128)
+        keybits = read_text(event / "device" / "capabilities" / "key", 1024)
+        kind = device_kind(name, phys, driver_name(event), keybits)
+        if kind is None:
+            continue
+        node = Path("/dev/input") / event.name
+        found.append((kind, name or kind, node))
+    return found
+
+
+def scan_lines() -> list[str]:
+    nodes = input_nodes()
+    lines: list[str] = []
+    if not any(kind == "rsinput" for kind, _name, _node in nodes):
+        lines.append("scan: no rsinput gamepad")
+    if not any(kind == "gpio-keys" for kind, _name, _node in nodes):
+        lines.append("scan: no gpio-keys device")
+    for kind, name, node in nodes:
+        lines.append(f'scan: {kind} {node.name} name="{name}"')
+    return lines
+
+
+def event_name(typ: int, code: int, value: int) -> str:
+    if typ == EV_KEY:
+        key = KEY_NAMES.get(code, f"KEY_{code}")
+        word = {0: "release", 1: "press", 2: "repeat"}.get(value, str(value))
+        return f"{key} {word}"
+    if typ == EV_ABS:
+        return f"{ABS_NAMES.get(code, f'ABS_{code}')} {value}"
+    if typ == EV_REL:
+        return f"REL_{code} {value}"
+    if typ == EV_SYN:
+        return f"{SYN_NAMES.get(code, f'SYN_{code}')} {value}"
+    return f"type{typ} code{code} {value}"
+
+
+def ioctl_int(fd: int, request: int, value: int) -> None:
+    # UI_SET_*BIT takes the code in the ioctl argument itself. A pointer
+    # is larger than EV_MAX and the kernel rejects it.
+    fcntl.ioctl(fd, request, int(value))
+
+
+def setup_uinput(name: str, keys: list[int], axes: list[tuple[int, int, int]]) -> int:
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        ioctl_int(fd, UI_SET_EVBIT, EV_KEY)
+        ioctl_int(fd, UI_SET_EVBIT, EV_SYN)
+        for code in keys:
+            ioctl_int(fd, UI_SET_KEYBIT, code)
+        if axes:
+            ioctl_int(fd, UI_SET_EVBIT, EV_ABS)
+            for code, _low, _high in axes:
+                ioctl_int(fd, UI_SET_ABSBIT, code)
+            for code, low, high in axes:
+                packed = struct.pack("<HHiiiiii", code, 0, 0, low, high, 0, 0, 0)
+                if len(packed) != 28:
+                    raise RuntimeError(f"uinput abs setup is {len(packed)} bytes")
+                fcntl.ioctl(fd, UI_ABS_SETUP, bytearray(packed))
+        ident = struct.pack("<HHHH", 0x0003, 0x2020, 0x3001, 1)
+        raw_name = name.encode("utf-8")[:80]
+        raw_name = raw_name + b"\0" * (80 - len(raw_name))
+        setup = ident + raw_name + struct.pack("<I", 0)
+        if len(setup) != 92:
+            raise RuntimeError(f"uinput setup is {len(setup)} bytes")
+        fcntl.ioctl(fd, UI_DEV_SETUP, bytearray(setup))
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def write_event(fd: int, typ: int, code: int, value: int) -> None:
+    os.write(fd, EVENT.pack(0, 0, typ, code, value))
+
+
+def emit_sample(gamepad: int, keys: int) -> None:
+    def key(fd: int, code: int) -> None:
+        write_event(fd, EV_KEY, code, 1)
+        write_event(fd, EV_SYN, SYN_REPORT, 0)
+        write_event(fd, EV_KEY, code, 0)
+        write_event(fd, EV_SYN, SYN_REPORT, 0)
+
+    def axis(fd: int, code: int, value: int) -> None:
+        write_event(fd, EV_ABS, code, value)
+        write_event(fd, EV_SYN, SYN_REPORT, 0)
+
+    key(keys, KEY_VOLUMEUP)
+    key(keys, KEY_VOLUMEDOWN)
+    key(keys, KEY_POWER)
+    key(keys, BTN_Z)
+    key(keys, BTN_C)
+    key(gamepad, BTN_SOUTH)
+    for code in (ABS_X, ABS_Y, ABS_RX, ABS_RY):
+        axis(gamepad, code, -1024)
+        axis(gamepad, code, 1024)
+    axis(gamepad, ABS_Z, 1023)
+    axis(gamepad, ABS_RZ, 1023)
+
+
+def ensure_uinput() -> None:
+    """QEMU only. The device gamepad is rsinput, so this is not used there."""
+    if not qemu_virt() or Path("/dev/uinput").exists():
+        return
+    subprocess.run(["modprobe", "uinput"], check=False)
+    if Path("/dev/uinput").exists():
+        return
+    try:
+        release = os.uname().release
+    except OSError:
+        return
+    root = Path("/lib/modules") / release
+    if not root.is_dir():
+        return
+    for candidate in sorted(root.rglob("uinput.ko*")):
+        subprocess.run(["insmod", str(candidate)], check=False)
+        if Path("/dev/uinput").exists():
+            return
+
+
+def inject_uinput(lines: list[str]) -> list[int]:
+    """QEMU only. Returns the uinput fds, or an empty list if it cannot."""
+    if not qemu_virt():
+        return []
+    ensure_uinput()
+    if not Path("/dev/uinput").exists():
+        lines.append("uinput: unavailable")
+        return []
+    try:
+        gamepad = setup_uinput(
+            "RetroidPocket Gamepad",
+            [BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR, BTN_SELECT, BTN_START],
+            [
+                (ABS_X, -1024, 1024),
+                (ABS_Y, -1024, 1024),
+                (ABS_RX, -1024, 1024),
+                (ABS_RY, -1024, 1024),
+                (ABS_Z, 0, 1830),
+                (ABS_RZ, 0, 1830),
+            ],
+        )
+        keys = setup_uinput(
+            "gpio-keys",
+            [KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_POWER, BTN_Z, BTN_C],
+            [],
+        )
+    except OSError as exc:
+        lines.append(f"uinput: unavailable {exc.errno}")
+        return []
+    lines.append("uinput: injected")
+    return [gamepad, keys]
+
+
+def open_nodes(already: set[str]) -> list[tuple[int, str, str]]:
+    opened: list[tuple[int, str, str]] = []
+    for _kind, name, node in input_nodes():
+        key = str(node)
+        if key in already or not node.exists():
+            continue
+        try:
+            fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        already.add(key)
+        opened.append((fd, name, key))
+    return opened
+
+
+def capture(root: Path, boot: Path) -> None:
+    lines = [
+        PROMPT,
+        "axes: ABS_X ABS_Y left stick, ABS_RX ABS_RY right stick, "
+        "ABS_Z left trigger, ABS_RZ right trigger; rear paddles are BTN_Z and BTN_C on gpio-keys",
+    ]
+    lines.extend(scan_lines())
+    write_text(root, boot / "input.txt", "\n".join(lines) + "\n")
+    uinput_fds = inject_uinput(lines)
+    known: set[str] = set()
+    opened: list[tuple[int, str, str]] = []
+    for _try in range(25):
+        opened.extend(open_nodes(known))
+        if not uinput_fds or len(known) >= 2:
+            break
+        time.sleep(0.1)
+    if uinput_fds and len(known) < 2:
+        lines.append("uinput: event nodes missing")
+    if uinput_fds:
+        try:
+            emit_sample(uinput_fds[0], uinput_fds[1])
+        except OSError as exc:
+            lines.append(f"uinput: emit failed {exc.errno}")
+    started = time.monotonic()
+    uptime = uptime_seconds()
+    remain = max(0.0, CAPTURE_UNTIL_UPTIME - uptime)
+    deadline = started + max(float(CAPTURE_MIN_SECONDS), remain)
+    lines.append(f"capture-window seconds={deadline - started:.0f}")
+    buffers = {fd: b"" for fd, _name, _key in opened}
+    names = {fd: name for fd, name, _key in opened}
+    seen = 0
+    next_flush = started
+    flush_n = 0
+    last_input_write = started
+    try:
+        while time.monotonic() < deadline and not _stop:
+            now = time.monotonic()
+            if now >= next_flush:
+                flush_n += 1
+                flush_session(root, boot, f"flush {flush_n}")
+                write_text(root, boot / "input.txt", "\n".join(lines) + "\n")
+                next_flush = now + 60
+            for fd, name, _key in open_nodes(known):
+                buffers[fd] = b""
+                names[fd] = name
+                opened.append((fd, name, _key))
+            fds = list(names)
+            if not fds:
+                time.sleep(0.2)
+                continue
+            readable, _writable, _errors = select.select(fds, [], [], 0.5)
+            for fd in readable:
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    continue
+                if not chunk:
+                    continue
+                buffers[fd] += chunk
+                while len(buffers[fd]) >= EVENT.size:
+                    _sec, _usec, typ, code, value = EVENT.unpack(buffers[fd][: EVENT.size])
+                    buffers[fd] = buffers[fd][EVENT.size :]
+                    lines.append(f"{names[fd]} {event_name(typ, code, value)}")
+                    seen += 1
+                    if len(lines) > 4000:
+                        lines = lines[:8] + lines[-3500:]
+            if seen and time.monotonic() - last_input_write >= 2:
+                write_text(root, boot / "input.txt", "\n".join(lines) + "\n")
+                last_input_write = time.monotonic()
+        lines.append(f"capture: ok events={seen} seconds={time.monotonic() - started:.0f}")
+    except Exception as exc:
+        lines.append(f"capture: error {type(exc).__name__}: {exc}")
+    finally:
+        write_text(root, boot / "input.txt", "\n".join(lines) + "\n")
+        for fd, _name, _key in opened:
+            os.close(fd)
+        for fd in uinput_fds:
+            try:
+                fcntl.ioctl(fd, UI_DEV_DESTROY)
+            except OSError:
+                pass
+            os.close(fd)
+        os.sync()
+
+
+def on_term(_signum: int, _frame: object) -> None:
+    global _stop
+    _stop = True
+
+
+def mark_state(name: str, text: str) -> None:
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    path = RUN_DIR / name
+    path.write_text(text, encoding="utf-8")
+
+
+def early() -> int:
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    state = mount_esp()
+    mark_state("esp", state + "\n")
+    if state in {"absent", "fail"}:
+        console(f"RP6OS_DIAG_EARLY esp={state}")
+        mark_state("capture-done", "no-esp\n")
+        return 0
+    root = log_root()
+    root.mkdir(parents=True, exist_ok=True)
+    slot = slot_name()
+    number = next_number(root)
+    boot = root / f"{number}-{slot}"
+    boot.mkdir(parents=True, exist_ok=True)
+    prune_boots(root)
+    hardware_snapshot(root, boot, slot)
+    os.sync()
+    mark_state("boot", f"{boot}\n")
+    console(f"RP6OS_DIAG_EARLY boot={number} slot={slot}")
+    return 0
+
+
+def daemon() -> int:
+    global _released
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    esp = read_text(RUN_DIR / "esp", 32)
+    if esp in {"absent", "fail"} or not (RUN_DIR / "boot").is_file():
+        mark_state("capture-done", "no-esp\n")
+        while not _stop:
+            time.sleep(1)
+        return 0
+    boot = Path(read_text(RUN_DIR / "boot", 256))
+    root = log_root()
+    if not inside_log(root, boot):
+        mark_state("capture-done", "bad-boot\n")
+        return 0
+    deadline = time.monotonic() + 180
+    while not SESSION_STARTED.exists() and time.monotonic() < deadline and not _stop:
+        time.sleep(0.2)
+    if mountpoint(MOUNT) and boot.is_dir():
+        capture(root, boot)
+        flush_session(root, boot, "flush final")
+    if qemu_virt():
+        _released = True
+        mark_state("capture-done", "ok\n")
+        console("RP6OS_DIAG_CAPTURE_DONE")
+        while not _stop:
+            time.sleep(1)
+        return 0
+    mark_state("capture-done", "ok\n")
+    console("RP6OS_DIAG_CAPTURE_DONE")
+    while not _stop:
+        time.sleep(1)
+    if mountpoint(MOUNT) and boot.is_dir() and inside_log(root, boot):
+        flush_session(root, boot, "shutdown")
+    return 0
+
+
+def self_test() -> None:
+    if EVENT.size != 24:
+        raise SystemExit(f"input_event is {EVENT.size} bytes")
+    blob = EVENT.pack(1, 2, EV_KEY, KEY_VOLUMEUP, 1)
+    _sec, _usec, typ, code, value = EVENT.unpack(blob)
+    if event_name(typ, code, value) != "KEY_VOLUMEUP press":
+        raise SystemExit("KEY_VOLUMEUP did not decode")
+    if event_name(EV_KEY, BTN_Z, 0) != "BTN_Z release":
+        raise SystemExit("BTN_Z did not decode")
+    if event_name(EV_ABS, ABS_X, -1024) != "ABS_X -1024":
+        raise SystemExit("ABS_X did not decode")
+    if event_name(EV_ABS, ABS_Z, 1023) != "ABS_Z 1023":
+        raise SystemExit("ABS_Z did not decode")
+    if not bit_is_set("80000 0 0 0", KEY_VOLUMEUP):
+        raise SystemExit("key bitmap parse missed KEY_VOLUMEUP")
+    scratch = Path("/tmp/rp6-diag-self")
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    scratch.mkdir()
+    root = scratch / LOG_NAME
+    root.mkdir()
+    for number in range(1, 8):
+        (root / f"{number}-a").mkdir()
+        (root / f"{number}-a" / "dmesg.txt").write_text("x\n", encoding="utf-8")
+    (root / "loader").mkdir()
+    removed = prune_boots(root, keep=5, max_bytes=10**9)
+    left = sorted(path.name for path in root.iterdir() if path.is_dir() and BOOT_DIR_RE.fullmatch(path.name))
+    if left != ["3-a", "4-a", "5-a", "6-a", "7-a"]:
+        raise SystemExit(f"prune left {left} removed {removed}")
+    if not (root / "loader").is_dir():
+        raise SystemExit("prune deleted a non-boot directory")
+    try:
+        assert_inside(root, scratch / "loader" / "entries" / "rp6os-a.conf")
+    except RuntimeError:
+        pass
+    else:
+        raise SystemExit("write guard allowed a path outside rp6os-logs")
+    huge = b"A" * (MAX_FILE + 50)
+    dest = root / "7-a" / "dmesg.txt"
+    write_file(root, dest, huge)
+    if dest.stat().st_size != MAX_FILE:
+        raise SystemExit("file cap did not keep the tail")
+    if PROMPT != (
+        "press every button once, move both sticks fully, "
+        "pull both triggers, press both rear paddles"
+    ):
+        raise SystemExit("prompt drifted")
+    print("self-test ok", flush=True)
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: rp6-diag early|daemon|umount|--self-test", file=sys.stderr)
+        return 1
+    cmd = sys.argv[1]
+    if cmd == "--self-test":
+        self_test()
+        return 0
+    if cmd == "early":
+        return early()
+    if cmd == "daemon":
+        return daemon()
+    if cmd == "umount":
+        umount_esp()
+        return 0
+    print(f"unknown command {cmd}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

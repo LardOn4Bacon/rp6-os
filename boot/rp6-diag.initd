@@ -1,0 +1,41 @@
+#!/sbin/openrc-run
+# Boot-runlevel logger. start_pre writes dmesg, the command line, and
+# the slot onto the RP6-ESP FAT partition before the default runlevel,
+# so a gamescope hang still leaves a folder. The daemon copies session
+# logs and records evdev for the button test. stop_post unmounts.
+# QEMU's poweroff -f does not run stop_post; rp6-ready unmounts there
+# after the daemon has closed the files.
+#
+# Nothing here has been run on the Pocket 6.
+
+description="Write rp6-os diagnostic logs onto the RP6-ESP FAT partition"
+
+command="/usr/libexec/rp6-diag"
+command_args="daemon"
+command_background=true
+pidfile="/run/rp6-diag.pid"
+
+depend() {
+	after localmount
+	before rp6-session
+}
+
+start_pre() {
+	mkdir -p /run/rp6-diag
+	if [ ! -x /usr/libexec/rp6-diag ]; then
+		printf 'RP6OS_DIAG_EARLY_FAIL reason=missing\n' >/dev/console
+		printf 'missing\n' >/run/rp6-diag/capture-done
+		return 0
+	fi
+	# early returns 0 when the FAT label is absent, and writes
+	# capture-done so rp6-ready does not wait out its timeout.
+	/usr/libexec/rp6-diag early || printf 'RP6OS_DIAG_EARLY_FAIL\n' >/dev/console
+	return 0
+}
+
+stop_post() {
+	if [ -x /usr/libexec/rp6-diag ]; then
+		/usr/libexec/rp6-diag umount || true
+	fi
+	return 0
+}

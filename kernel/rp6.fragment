@@ -48,6 +48,9 @@ CONFIG_BACKLIGHT_PWM=m
 # the evdev node exists without a module load. SERIAL_DEV_BUS is built
 # in with it. The GENI console already needs that bus.
 CONFIG_INPUT_EVDEV=y
+# uinput is how the QEMU boot proves the button log can name keys.
+# The Pocket 6 gamepad is rsinput and the paddles are gpio-keys.
+CONFIG_INPUT_UINPUT=y
 CONFIG_INPUT_JOYSTICK=y
 CONFIG_JOYSTICK_RSINPUT=y
 CONFIG_SERIAL_DEV_BUS=y

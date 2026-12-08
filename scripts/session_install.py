@@ -55,6 +55,8 @@ def install_files(root: Path) -> None:
         REPO / "boot" / "rp6-session.initd": root / "etc" / "init.d" / "rp6-session",
         REPO / "boot" / "rp6-session-user": libexec / "rp6-session-user",
         REPO / "boot" / "rp6-session-marker": libexec / "rp6-session-marker",
+        REPO / "boot" / "rp6-diag.initd": root / "etc" / "init.d" / "rp6-diag",
+        REPO / "boot" / "rp6-diag": libexec / "rp6-diag",
         REPO / "scripts" / "fetch_steam_client.py": libexec / "rp6-steam-bootstrap",
         REPO / "scripts" / "fetch_fex_rootfs.py": libexec / "rp6-fetch-fex-rootfs",
     }
@@ -67,6 +69,13 @@ def install_files(root: Path) -> None:
     if link.is_symlink() or link.exists():
         link.unlink()
     link.symlink_to("/etc/init.d/rp6-session")
+    boot_level = root / "etc" / "runlevels" / "boot"
+    if not boot_level.is_dir():
+        die("root has no OpenRC boot runlevel")
+    diag_link = boot_level / "rp6-diag"
+    if diag_link.is_symlink() or diag_link.exists():
+        diag_link.unlink()
+    diag_link.symlink_to("/etc/init.d/rp6-diag")
     quiet_tty1(root)
 
 
