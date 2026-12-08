@@ -687,8 +687,14 @@ def publish_qemu_lavapipe(root: Path, out: Path, log: Path, pins: dict[str, str]
     if not any(cpv.startswith("llvm-core/llvm-") for cpv in cpvs(index)):
         die("qemu lavapipe binhost has no llvm")
     device_index = (out / "binhost" / "Packages").read_text(encoding="utf-8")
-    if "lavapipe" in device_index:
-        die("lavapipe leaked into the device binhost")
+    for cpv in cpvs(device_index):
+        if not atom_matches(pins["MESA_ATOM"], cpv):
+            continue
+        enabled = use_for(device_index, cpv).split()
+        # IUSE names every VIDEO_CARDS flag, including lavapipe, even when
+        # the device build left it off. Only an enabled flag is a leak.
+        if "video_cards_lavapipe" in enabled or "llvm" in enabled:
+            die(f"lavapipe leaked into the device binhost: {cpv} USE={enabled}")
     dest = out / "qemu-lavapipe"
     shutil.copytree(host_pkg, dest, ignore=shutil.ignore_patterns("*.lock", "tmp"))
     print("RP6_QEMU_LAVAPIPE_OK", flush=True)
