@@ -13,7 +13,9 @@
 # The device command is: gamescope -e -- steam -gamepadui
 # Steam's -gamepadui is the current Big Picture / Deck UI flag.
 # QEMU virt (compatible linux,dummy-virt) uses --backend headless and
-# does not download Steam. The client prints RP6OS_SESSION_UP.
+# does not download Steam. The service prints RP6OS_SESSION_LAUNCH
+# before gamescope initializes its backend. Full compositing is
+# untested here; Turnip on the device is that path.
 # That boot is -display none, so tty1 has no reader. agetty would return
 # without running the login, and rp6-ready would power off. The virt
 # path starts the same user script with su and waits for it.

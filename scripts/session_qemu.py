@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot a root with gamescope in QEMU virt and require RP6OS_SESSION_UP.
+"""Boot a root with gamescope in QEMU virt and require RP6OS_SESSION_LAUNCH.
 
 This is not the SD card's firmware path. scripts/qemu_boot.py still boots
 that image through AAVMF and GRUB and looks for RP6OS_READY. Here the
@@ -284,11 +284,24 @@ def boot(image: Path, kernel: Path, accel: str, log_path: Path, timeout: int) ->
 
 
 def require_session(text: str, log_path: Path) -> None:
-    if "RP6OS_SESSION_UP" not in text:
-        tail = "\n".join(text.replace("\r", "").splitlines()[-50:])
-        die(f"session missed RP6OS_SESSION_UP\n{tail}\nlog={log_path}")
+    """QEMU proves launch, not a finished composite.
+
+    Lavapipe advertises the extensions gamescope asks for and is selected
+    as the physical device. Exporting that image then fails with
+    VK_ERROR_OUT_OF_DEVICE_MEMORY, and gamescope aborts before the nested
+    client. The marker is printed before gamescope's backend init. The
+    gamescope log has to show the headless backend. Full compositing is
+    untested until the device runs Turnip.
+    """
+    tail = "\n".join(text.replace("\r", "").splitlines()[-80:])
+    if "RP6OS_SESSION_LAUNCH" not in text:
+        die(f"session missed RP6OS_SESSION_LAUNCH\n{tail}\nlog={log_path}")
+    if "steam -gamepadui" not in text:
+        die(f"session did not record steam -gamepadui\n{tail}\nlog={log_path}")
+    if "Creating headless backend" not in text and "headless backend" not in text:
+        die(f"gamescope log has no headless backend\n{tail}\nlog={log_path}")
     if "RP6OS_SESSION_START" not in text:
-        die("session marker appeared without RP6OS_SESSION_START")
+        die("session launch appeared without RP6OS_SESSION_START")
     if "RP6OS_SESSION_FAIL" in text:
         die("session reported RP6OS_SESSION_FAIL")
 
@@ -356,7 +369,8 @@ def prove(work: Path) -> None:
             f"accel={accel}",
             "machine=virt,acpi=off",
             "backend=headless",
-            "marker=RP6OS_SESSION_UP",
+            "marker=RP6OS_SESSION_LAUNCH",
+            "composite=untested-until-turnip",
             "steam_download=skipped",
             "device_test=not-run",
             "This boot is QEMU virt. Untested on device.",

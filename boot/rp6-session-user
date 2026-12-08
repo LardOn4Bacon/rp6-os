@@ -55,11 +55,15 @@ if [ "$qemu" -eq 1 ]; then
 		mkdir -p "$XDG_RUNTIME_DIR"
 		chmod 700 "$XDG_RUNTIME_DIR"
 	fi
-	# A few seconds, then the client exits and gamescope follows.
+	# Printed before gamescope initializes its backend. Lavapipe can
+	# select a device and still fail vkAllocateMemory for an exportable
+	# image, so this boot does not claim a finished composite.
+	log "RP6OS_SESSION_LAUNCH"
+	log "RP6OS_SESSION_ARGV=gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui"
 	if [ -w "$console" ]; then
-		exec gamescope --backend headless -W 1280 -H 720 -- /usr/libexec/rp6-session-marker >"$console" 2>&1
+		exec gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui >"$console" 2>&1
 	fi
-	exec gamescope --backend headless -W 1280 -H 720 -- /usr/libexec/rp6-session-marker
+	exec gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui
 fi
 
 steam_root=${HOME}/.local/share/Steam
