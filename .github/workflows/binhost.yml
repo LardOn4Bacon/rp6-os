@@ -27,6 +27,13 @@ jobs:
       - name: Install zstd
         run: sudo apt-get update && sudo apt-get install -y zstd
 
+      # Fail here, before any compile, when the package set does not
+      # resolve. The same check also runs at the start of the build.
+      - name: Resolve the package graph
+        env:
+          WORK_DIR: ${{ runner.temp }}/rp6-os-binhost
+        run: python3 scripts/binhost.py pretend
+
       - name: Build GPKG binhost
         env:
           WORK_DIR: ${{ runner.temp }}/rp6-os-binhost

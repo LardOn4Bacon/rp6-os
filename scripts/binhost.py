@@ -342,6 +342,8 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 # The gtk plugin pulls gtk+, which wants cairo[X]. Gamescope
                 # does not need that plugin. The profile has no X stack for it.
                 "gui-libs/libdecor -gtk",
+                # libdecor always depends on pango, and pango requires this.
+                "media-libs/freetype harfbuzz",
                 "sys-auth/pambase elogind -systemd",
                 "sys-auth/elogind -systemd",
                 "",
@@ -385,6 +387,58 @@ def stream_chroot(root: Path, script: str, log: Path) -> int:
             sys.stdout.flush()
             handle.write(line)
     return proc.wait()
+
+
+def pretend_script(wanted: list[str]) -> str:
+    # One resolution of the whole set, including build dependencies.
+    # autounmask is off: a clean tree needs no keyword or USE edits.
+    # wlroots' published arm64 binpkg is linked to libdisplay-info 0.3,
+    # and gamescope 3.17.1 requires 0.4, so that binpkg is not a candidate.
+    return (
+        "NOCOLOR=1 emerge --pretend --verbose --with-bdeps=y --ask=n --autounmask=n "
+        "--usepkg-exclude gui-libs/wlroots --color=n "
+        + " ".join(wanted)
+    )
+
+
+def graph_problem(text: str) -> str | None:
+    """Why a pretend log is not a clean resolution. None means it is clean."""
+    lowered = text.lower()
+    for needle in (
+        "necessary to proceed",
+        "slot conflict",
+        "there are no ebuilds",
+        "all ebuilds that could satisfy",
+        "blocked packages",
+    ):
+        if needle in lowered:
+            return needle
+    if "these are the packages that would be merged" not in lowered:
+        return "no merge list"
+    return None
+
+
+def resolve_graph(root: Path, wanted: list[str], log: Path) -> None:
+    print("RP6_GRAPH_BEGIN", flush=True)
+    log.write_text("", encoding="utf-8")
+    code = stream_chroot(root, pretend_script(wanted), log)
+    text = log.read_text(encoding="utf-8", errors="replace")
+    problem = graph_problem(text)
+    print(f"RP6_GRAPH_EXIT={code}", flush=True)
+    if problem:
+        print(f"RP6_GRAPH_PROBLEM={problem}", flush=True)
+    for atom in wanted:
+        needle = cpv_of(atom).split(":", 1)[0]
+        name = needle.split("/")[-1]
+        # Versioned atoms must show up. Unversioned atoms match the package name.
+        if atom.startswith("="):
+            if needle not in text:
+                problem = problem or f"missing {needle}"
+        elif f"{needle}-" not in text and f"{needle}:" not in text:
+            problem = problem or f"missing {name}"
+    if code != 0 or problem:
+        die(f"package graph did not resolve ({problem or 'exit ' + str(code)})")
+    print("RP6_GRAPH_OK", flush=True)
 
 
 def emerge_one(root: Path, atom: str, log: Path) -> float:
@@ -495,6 +549,7 @@ def build() -> None:
         print(info.stdout, end="", flush=True)
         if pins["COMMON_FLAGS"] not in info.stdout:
             die("chroot CFLAGS do not match the pin")
+        resolve_graph(root, atoms(pins), out / "pretend.log")
         times: list[tuple[str, float]] = []
         for atom in atoms(pins):
             times.append((atom, emerge_one(root, atom, log)))
@@ -605,6 +660,30 @@ def resolve_inside(root: Path, path: Path) -> Path:
     except ValueError:
         die(f"compiler path escaped the root: {current}")
     return current
+
+
+def pretend() -> None:
+    """Resolve the full package set. This does not compile or install."""
+    pins = load_env(ENV_PATH)
+    work = work_dir()
+    out = work / "out"
+    out.mkdir(parents=True, exist_ok=True)
+    rootfs = build_stage(work)
+    root = work / "root"
+    unpack(rootfs, root)
+    require_openrc(root)
+    qemu = False
+    if not host_arch_is_arm64():
+        if os.environ.get("RP6_ALLOW_QEMU") != "1":
+            die("package graph resolve needs a native aarch64 host (or RP6_ALLOW_QEMU=1)")
+        qemu = True
+    mounts = prepare_root(root, qemu)
+    try:
+        mount_overlay(root, mounts)
+        write_make_conf(root, pins, buildpkg=True)
+        resolve_graph(root, atoms(pins), out / "pretend.log")
+    finally:
+        mounts.close()
 
 
 def install() -> None:
@@ -724,6 +803,14 @@ def self_test() -> None:
     assert pins["BINPKG_SIGNING"] == "skipped"
     assert atom_matches("sys-auth/elogind", "sys-auth/elogind-255.17")
     assert not atom_matches("=gui-wm/gamescope-3.17.1", "gui-wm/gamescope-3.17.2")
+    command = pretend_script(atoms(pins))
+    assert "--with-bdeps=y" in command
+    assert "--autounmask=n" in command
+    assert "--usepkg-exclude gui-libs/wlroots" in command
+    assert pins["GAMESCOPE_ATOM"] in command
+    assert graph_problem("These are the packages that would be merged, in order:\n") is None
+    assert graph_problem("slot conflict: media-libs/libdisplay-info") == "slot conflict"
+    assert graph_problem("The following USE changes are necessary to proceed:") == "necessary to proceed"
     sample = "CPV: app-editors/nano-9.3\nUSE: ncurses nls\n\nCPV: media-libs/mesa-26.2.7\nUSE: vulkan\n"
     assert use_for(sample, "app-editors/nano-9.3") == "ncurses nls"
     assert use_for(sample, "missing") == ""
@@ -742,12 +829,14 @@ def main() -> int:
         if "--self-test" in sys.argv[1:]:
             self_test()
             return 0
-        if len(sys.argv) != 2 or sys.argv[1] not in {"build", "install"}:
-            die("usage: binhost.py build|install|--self-test")
+        if len(sys.argv) != 2 or sys.argv[1] not in {"build", "install", "pretend"}:
+            die("usage: binhost.py build|install|pretend|--self-test")
         self_test()
         ensure_root()
         if sys.argv[1] == "build":
             build()
+        elif sys.argv[1] == "pretend":
+            pretend()
         else:
             install()
     except Fail as exc:
