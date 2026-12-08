@@ -1,0 +1,45 @@
+#!/sbin/openrc-run
+# Autologin user gamer on tty1 and start the Gamescope session.
+#
+# tty1's inittab getty is commented out when the image is built, so this
+# service owns that terminal. agetty --autologin passes -f to login.
+# login's PAM stack, with elogind enabled on pambase, opens the seat and
+# sets XDG_RUNTIME_DIR. That is the OpenRC path in PLATFORM.md's agetty
+# fallback. greetd is not installed: this kiosk never draws a greeter.
+#
+# gamescope 3.17.1 (src/main.cpp) documents:
+#   -e, --steam                 enable Steam integration
+#   --backend headless          no window, no DRM output
+# The device command is: gamescope -e -- steam -gamepadui
+# Steam's -gamepadui is the current Big Picture / Deck UI flag.
+# QEMU virt (compatible linux,dummy-virt) uses --backend headless and
+# does not download Steam. The client prints RP6OS_SESSION_UP.
+#
+# If /usr/bin/gamescope is absent, this returns immediately so the stage
+# image's qemu-boot still reaches RP6OS_READY.
+
+description="Autologin gamer on tty1 into gamescope"
+
+depend() {
+	after local
+	before rp6-ready
+	use elogind dbus
+}
+
+start() {
+	if [ ! -x /usr/bin/gamescope ]; then
+		printf 'RP6OS_SESSION_DEFERRED reason=no-gamescope\n' >/dev/console
+		return 0
+	fi
+	printf 'RP6OS_SESSION_START\n' >/dev/console
+	if [ -x /etc/init.d/elogind ]; then
+		rc-service elogind start
+	fi
+	if [ -c /dev/tty1 ]; then
+		agetty --autologin gamer --noclear tty1 linux
+		return $?
+	fi
+	printf 'RP6OS_SESSION_NO_TTY1\n' >/dev/console
+	su - gamer -c /usr/libexec/rp6-session-user
+	return $?
+}

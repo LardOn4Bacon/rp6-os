@@ -6,7 +6,10 @@
 description="Print the rp6-os ready marker"
 
 depend() {
-	after local
+	# rp6-session returns before this starts. On the stage image that is
+	# immediate (gamescope is not installed). On the session proof it waits
+	# until headless gamescope has printed RP6OS_SESSION_UP.
+	after local rp6-session
 }
 
 rp6_qemu_virt() {

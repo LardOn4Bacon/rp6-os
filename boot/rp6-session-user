@@ -1,0 +1,59 @@
+#!/bin/sh
+# Session body for user gamer. login (or su) has already started, so
+# elogind's PAM module has had a chance to set XDG_RUNTIME_DIR and XDG_SEAT.
+#
+# Device, Steam present:
+#   gamescope -e -- steam -gamepadui
+# gamescope 3.17.1 src/main.cpp: -e / --steam is "enable Steam integration".
+# steam -gamepadui is Steam's Big Picture UI (the Deck UI). Same flags as
+# Valve's gamescope headless examples in 2025-2026.
+#
+# Device, Steam absent: the bootstrap, which downloads Valve's arm64 client.
+# It does not start gamescope. The next login finds the client and enters
+# Big Picture.
+#
+# QEMU virt: gamescope --backend headless for a few seconds. No Steam download.
+# SwiftShader is the only ICD on this path. Turnip is not installed as the
+# QEMU ICD; freedreno has no Adreno here. VK_DRIVER_FILES hides every other ICD.
+
+set -u
+
+console=/dev/console
+log() {
+	printf '%s\n' "$1" >"$console"
+}
+
+log "RP6OS_SESSION_USER=$(id -un)"
+log "RP6OS_SESSION_SEAT=${XDG_SEAT:-none}"
+log "RP6OS_SESSION_RUNTIME=${XDG_RUNTIME_DIR:-none}"
+
+qemu=0
+compat=/sys/firmware/devicetree/base/compatible
+if [ -r "$compat" ] && tr '\0' '\n' <"$compat" | grep -a -qx 'linux,dummy-virt'; then
+	qemu=1
+fi
+
+if [ "$qemu" -eq 1 ]; then
+	icd=""
+	for candidate in /usr/share/vulkan/icd.d/vk_swiftshader_icd.json; do
+		if [ -f "$candidate" ]; then
+			icd=$candidate
+		fi
+	done
+	if [ -z "$icd" ]; then
+		log "RP6OS_SESSION_FAIL reason=no-swiftshader-icd"
+		exit 1
+	fi
+	export VK_DRIVER_FILES="$icd"
+	# A few seconds, then the client exits and gamescope follows.
+	exec gamescope --backend headless -W 1280 -H 720 -- /usr/libexec/rp6-session-marker >"$console" 2>&1
+fi
+
+steam_root=${HOME}/.local/share/Steam
+if [ ! -f "$steam_root/.rp6-steam-ready" ]; then
+	log "RP6OS_SESSION_BOOTSTRAP"
+	exec /usr/libexec/rp6-steam-bootstrap
+fi
+
+export PATH="${HOME}/.local/bin:${PATH}"
+exec gamescope -e -- steam -gamepadui >"$console" 2>&1

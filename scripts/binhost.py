@@ -38,6 +38,11 @@ ENV_KEYS = (
     "MESA_USE",
     "SMALL_ATOM",
     "MESA_ATOM",
+    "ELOGIND_ATOM",
+    "PAMBASE_ATOM",
+    "GAMESCOPE_ATOM",
+    "FEX_ATOM",
+    "SWIFTSHADER_ATOM",
     "BINPKG_FORMAT",
     "BINPKG_SIGNING",
 )
@@ -95,7 +100,15 @@ def atoms(pins: dict[str, str]) -> list[str]:
     override = os.environ.get("RP6_BINHOST_ATOMS", "").strip()
     if override:
         return override.split()
-    return [pins["SMALL_ATOM"], pins["MESA_ATOM"]]
+    return [
+        pins["SMALL_ATOM"],
+        pins["MESA_ATOM"],
+        pins["ELOGIND_ATOM"],
+        pins["PAMBASE_ATOM"],
+        pins["GAMESCOPE_ATOM"],
+        pins["FEX_ATOM"],
+        pins["SWIFTSHADER_ATOM"],
+    ]
 
 
 def ensure_root() -> None:
@@ -175,10 +188,113 @@ def prepare_root(root: Path, qemu: bool) -> Mounts:
     return mounts
 
 
+def mount_overlay(root: Path, mounts: Mounts) -> None:
+    source = REPO / "overlay"
+    if not (source / "profiles" / "repo_name").is_file():
+        die(f"overlay is missing at {source}")
+    dest = root / "var/db/repos/rp6-os"
+    dest.mkdir(parents=True, exist_ok=True)
+    mounts.add(str(source), dest, ["--bind"])
+
+
+def install_overlay_repo(root: Path) -> None:
+    repos = root / "etc/portage/repos.conf"
+    snippet = "\n".join(
+        [
+            "[rp6-os]",
+            "location = /var/db/repos/rp6-os",
+            "priority = 100",
+            "auto-sync = no",
+            "",
+        ]
+    )
+    if repos.is_dir():
+        (repos / "rp6-os.conf").write_text(snippet, encoding="utf-8")
+        return
+    if repos.is_file():
+        text = repos.read_text(encoding="utf-8")
+        if "[rp6-os]" not in text:
+            repos.write_text(text.rstrip() + "\n\n" + snippet, encoding="utf-8")
+        return
+    repos.parent.mkdir(parents=True, exist_ok=True)
+    repos.mkdir()
+    (repos / "rp6-os.conf").write_text(snippet, encoding="utf-8")
+
+
+def vdb_cpvs(root: Path) -> set[str]:
+    found: set[str] = set()
+    vdb = root / "var/db/pkg"
+    if not vdb.is_dir():
+        return found
+    for cat in vdb.iterdir():
+        if not cat.is_dir() or cat.name.startswith("."):
+            continue
+        for pkg in cat.iterdir():
+            if pkg.is_dir() and (pkg / "CONTENTS").is_file():
+                found.add(f"{cat.name}/{pkg.name}")
+    return found
+
+
+def already_packaged(root: Path, cpv: str) -> bool:
+    cat, pf = cpv.split("/", 1)
+    base = root / "var/cache/binpkgs" / cat
+    if not base.is_dir():
+        return False
+    for path in base.rglob("*"):
+        if path.is_file() and pf in path.name and ".gpkg.tar" in path.name:
+            return True
+    return False
+
+
+def runtime_cpvs(root: Path, wanted: list[str]) -> set[str]:
+    """CPVs emerge would install for the atoms, without build dependencies."""
+    script = (
+        "NOCOLOR=1 emerge --pretend --with-bdeps=n --emptytree --color=n --ask=n "
+        + " ".join(wanted)
+    )
+    proc = chroot(root, script, capture_output=True)
+    if proc.returncode != 0:
+        die(f"emerge --pretend failed\n{proc.stdout}\n{proc.stderr}")
+    found: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if "]" not in line or "/" not in line:
+            continue
+        token = line.split("]", 1)[-1].strip().split()
+        if not token:
+            continue
+        cpv = token[0].split("::", 1)[0].split(":", 1)[0]
+        if "/" in cpv and " " not in cpv:
+            found.add(cpv)
+    if not found:
+        die("emerge --pretend listed no packages")
+    return found
+
+
+def republish(root: Path, needed: set[str], before: set[str]) -> None:
+    """Copy new runtime packages that came from Gentoo's binhost into ours.
+
+    FEATURES=buildpkg records packages this job compiles. A dependency
+    installed with getbinpkg is not in PKGDIR, and the install job has no
+    other binhost. quickpkg republishes those. The stage's original vdb
+    is skipped: the install root is that same stage. Build tools such as
+    clang are not in the runtime set, so they are not packed.
+    """
+    installed = vdb_cpvs(root)
+    for cpv in sorted(needed & installed - before):
+        if already_packaged(root, cpv):
+            continue
+        print(f"RP6_QUICKPKG {cpv}", flush=True)
+        proc = chroot(root, "quickpkg --include-config=y =" + cpv, capture_output=True)
+        if proc.returncode != 0:
+            die(f"quickpkg failed for {cpv}\n{proc.stdout}\n{proc.stderr}")
+
+
 def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None:
     features = "-sandbox -usersandbox -userpriv -binpkg-signing"
     if buildpkg:
-        features = "buildpkg " + features
+        # getbinpkg pulls Gentoo's arm64 binpkgs for dependencies whose USE
+        # matches. Packages we compile are still written to PKGDIR.
+        features = "buildpkg getbinpkg " + features
     else:
         # The binhost is unsigned. Ignore signatures so emerge -G does not
         # reject the packages. Signing stays skipped.
@@ -208,10 +324,37 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
     path.write_text(path.read_text(encoding="utf-8") + block, encoding="utf-8")
     use = root / "etc/portage/package.use"
     use.mkdir(parents=True, exist_ok=True)
+    cards = " ".join(f"video_cards_{card}" for card in pins["VIDEO_CARDS"].split())
     (use / "rp6-os").write_text(
-        f"media-libs/mesa {pins['MESA_USE']} video_cards_{pins['VIDEO_CARDS']}\n",
+        "\n".join(
+            [
+                f"media-libs/mesa {pins['MESA_USE']} {cards}",
+                # gamescope 3.17.1 has no elogind USE. systemd is automagic;
+                # -systemd and no sys-apps/systemd installed leaves it off.
+                # pipewire is the audio path PLATFORM.md asks for.
+                "gui-wm/gamescope -systemd pipewire -sdl -avif -libei -gui -test",
+                "sys-auth/pambase elogind -systemd",
+                "sys-auth/elogind -systemd",
+                "",
+            ]
+        ),
         encoding="utf-8",
     )
+    keywords = root / "etc/portage/package.accept_keywords"
+    keywords.mkdir(parents=True, exist_ok=True)
+    (keywords / "rp6-os").write_text(
+        "\n".join(
+            [
+                "gui-wm/gamescope ~arm64",
+                "app-emulation/FEX ~arm64",
+                "media-libs/swiftshader ~arm64",
+                "media-libs/libdisplay-info ~arm64",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    install_overlay_repo(root)
 
 
 def chroot(root: Path, script: str, **kwargs) -> subprocess.CompletedProcess[str]:
@@ -326,7 +469,9 @@ def build() -> None:
         qemu = True
     mounts = prepare_root(root, qemu)
     try:
+        mount_overlay(root, mounts)
         write_make_conf(root, pins, buildpkg=True)
+        before = vdb_cpvs(root)
         info = chroot(
             root,
             "portageq envvar CFLAGS; portageq envvar USE; portageq envvar VIDEO_CARDS; portageq envvar BINPKG_FORMAT",
@@ -340,6 +485,8 @@ def build() -> None:
         times: list[tuple[str, float]] = []
         for atom in atoms(pins):
             times.append((atom, emerge_one(root, atom, log)))
+        needed = runtime_cpvs(root, atoms(pins))
+        republish(root, needed, before)
         regen = chroot(root, "emaint --fix binhost", capture_output=True)
         if regen.returncode != 0:
             die(f"emaint --fix binhost failed\n{regen.stderr}")
@@ -349,7 +496,7 @@ def build() -> None:
         if not built:
             die("Packages index is empty")
         for atom in atoms(pins):
-            if cpv_of(atom) not in built:
+            if not any(atom_matches(atom, cpv) for cpv in built):
                 die(f"Packages index has no {cpv_of(atom)}; have {built}")
         dest = out / "binhost"
         shutil.copytree(
@@ -383,6 +530,13 @@ def build() -> None:
 
 def cpv_of(atom: str) -> str:
     return atom[1:] if atom.startswith("=") else atom
+
+
+def atom_matches(atom: str, cpv: str) -> bool:
+    want = cpv_of(atom)
+    if atom.startswith("="):
+        return cpv == want
+    return cpv == want or cpv.startswith(want + "-")
 
 
 def cpvs(index: str) -> list[str]:
@@ -462,6 +616,7 @@ def install() -> None:
         qemu = True
     mounts = prepare_root(root, qemu)
     try:
+        mount_overlay(root, mounts)
         write_make_conf(root, pins, buildpkg=False)
         # The stage ships a signed Gentoo binhost. Drop it so emerge -G can
         # only fetch the unsigned packages this job just built.
@@ -530,10 +685,10 @@ def install() -> None:
         if ">>> Compiling" in plain or ">>> Unpacking source" in plain:
             die("emerge log shows a source build")
         for atom in atoms(pins):
-            cpv = cpv_of(atom)
-            found = any("Emerging binary" in line and cpv in line for line in plain.splitlines())
+            needle = cpv_of(atom)
+            found = any("Emerging binary" in line and needle in line for line in plain.splitlines())
             if not found:
-                die(f"emerge log does not show a binary install of {cpv}")
+                die(f"emerge log does not show a binary install of {needle}")
     finally:
         mounts.close()
 
@@ -548,12 +703,24 @@ def self_test() -> None:
     assert "-llvm" in pins["MESA_USE"].split()
     assert pins["SMALL_ATOM"] == "=sys-apps/pciutils-3.15.0"
     assert pins["MESA_ATOM"] == "=media-libs/mesa-26.2.7"
+    assert pins["ELOGIND_ATOM"] == "sys-auth/elogind"
+    assert pins["PAMBASE_ATOM"] == "sys-auth/pambase"
+    assert pins["GAMESCOPE_ATOM"] == "=gui-wm/gamescope-3.17.1"
+    assert pins["FEX_ATOM"] == "=app-emulation/FEX-2610"
+    assert pins["SWIFTSHADER_ATOM"] == "=media-libs/swiftshader-20261125"
     assert pins["BINPKG_SIGNING"] == "skipped"
+    assert atom_matches("sys-auth/elogind", "sys-auth/elogind-255.17")
+    assert not atom_matches("=gui-wm/gamescope-3.17.1", "gui-wm/gamescope-3.17.2")
     sample = "CPV: app-editors/nano-9.3\nUSE: ncurses nls\n\nCPV: media-libs/mesa-26.2.7\nUSE: vulkan\n"
     assert use_for(sample, "app-editors/nano-9.3") == "ncurses nls"
     assert use_for(sample, "missing") == ""
     assert "gcc" in COMPILER_NAMES
     assert "gcc-config" not in COMPILER_NAMES
+    from fetch_fex_rootfs import self_test as fex_self_test
+    from fetch_steam_client import self_test as steam_self_test
+
+    steam_self_test()
+    fex_self_test()
     print("self-test ok", flush=True)
 
 
