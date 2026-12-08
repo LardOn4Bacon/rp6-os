@@ -3,7 +3,10 @@ name: sd-image
 on:
   pull_request:
   push:
-    branches: [main]
+    # cursor/** matches docs.yml. A push to that branch starts this
+    # workflow, including qemu-boot. Opening the pull request from an
+    # actions token does not.
+    branches: [main, "cursor/**"]
 
 permissions:
   contents: read

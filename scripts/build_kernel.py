@@ -29,6 +29,8 @@ FRAGMENT = REPO / "kernel" / "rp6.fragment"
 PATCHES = (
     REPO / "kernel" / "patches" / "0001-arm64-dts-qcom-rp6-panel-and-rear-paddles.patch",
     REPO / "kernel" / "patches" / "0002-drm-panel-visionox-vtdr6130-rp6-rails.patch",
+    REPO / "kernel" / "patches" / "0003-input-rsinput-gamepad.patch",
+    REPO / "kernel" / "patches" / "0004-arm64-dts-qcom-rp6-uart-gamepad.patch",
 )
 PIN_KEYS = (
     "KERNEL_TREE",
@@ -73,6 +75,9 @@ CONTRACT = {
     "CONFIG_DRM_MSM": "m",
     "CONFIG_DRM_PANEL_VISIONOX_VTDR6130": "m",
     "CONFIG_INPUT_EVDEV": "y",
+    "CONFIG_INPUT_JOYSTICK": "y",
+    "CONFIG_JOYSTICK_RSINPUT": "y",
+    "CONFIG_SERIAL_DEV_BUS": "y",
     "CONFIG_KEYBOARD_GPIO": "y",
     "CONFIG_INPUT_TOUCHSCREEN": "y",
     "CONFIG_TOUCHSCREEN_EDT_FT5X06": "m",
@@ -119,6 +124,8 @@ DTB_NEEDLES = (
     b"visionox,vtdr6130",
     b"Back Paddle Left",
     b"Back Paddle Right",
+    b"retroidpocket,rsinput",
+    b"RetroidPocket Gamepad",
 )
 DTB_FORBIDDEN = (
     b"vtdr6130,rp6",
@@ -137,6 +144,17 @@ PATCH_ORIGINS = (
         "kernel/patches/0002-drm-panel-visionox-vtdr6130-rp6-rails.patch",
         "vdd18 and vdd28 supply names from Retroid's RP6 panel descriptor; "
         "binding properties added beside them",
+    ),
+    (
+        "kernel/patches/0003-input-rsinput-gamepad.patch",
+        "rsinput.c, Kconfig text, and ayntec,rsinput.yaml from "
+        "RetroidPocket/linux 2209a42da1a891d0d140293f5831c50e4aa9cc61; "
+        "GPL-2.0-only, copyright Teguh Sobirin",
+    ),
+    (
+        "kernel/patches/0004-arm64-dts-qcom-rp6-uart-gamepad.patch",
+        "uart15 gamepad node from Retroid qcs8550-retroidpocket-common.dtsi "
+        "plus axis-range 1024 from the RP6 dts, same commit",
     ),
 )
 
@@ -310,7 +328,29 @@ def apply_patches(src: Path) -> None:
             die(f"patch did not apply cleanly: {patch.name}\n{proc.stdout}")
 
 
-def check_dtb(path: Path) -> None:
+GAMEPAD_PATH = "/soc@0/geniqup@8c0000/serial@89c000/gamepad"
+UART15_PATH = "/soc@0/geniqup@8c0000/serial@89c000"
+# BTN_Z is 0x135 and BTN_C is 0x132 in linux-event-codes.h. The paddle
+# nodes already use those macros. fdtget prints the numbers.
+PADDLE_CODES = {
+    "/gpio-keys/key-paddle-left": ("Back Paddle Left", 0x135),
+    "/gpio-keys/key-paddle-right": ("Back Paddle Right", 0x132),
+}
+
+
+def fdtget(dtb: Path, node: str, prop: str, kind: str) -> str:
+    proc = subprocess.run(
+        ["fdtget", "-t", kind, str(dtb), node, prop],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        die(f"fdtget {node} {prop} failed\n{proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def check_dtb(path: Path) -> dict[str, str]:
     blob = path.read_bytes()
     if blob[:4] != b"\xd0\x0d\xfe\xed":
         die(f"{path.name} is not an FDT")
@@ -320,6 +360,63 @@ def check_dtb(path: Path) -> None:
     for needle in DTB_FORBIDDEN:
         if needle in blob:
             die(f"DTB contains {needle.decode()}, which this patch does not instantiate")
+    if shutil.which("dtc") is None or shutil.which("fdtget") is None:
+        die("dtc and fdtget are required to check the gamepad node")
+    dts = subprocess.run(
+        ["dtc", "-I", "dtb", "-O", "dts", "-o", "-", str(path)],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if dts.returncode != 0:
+        die(f"dtc failed\n{dts.stderr.strip()}")
+    if 'compatible = "retroidpocket,rsinput";' not in dts.stdout:
+        die("dtc output has no retroidpocket,rsinput node")
+    if "gamepad,rsinput" in dts.stdout:
+        die("dtc output contains the AYN compatible gamepad,rsinput")
+    facts = {
+        "uart15_status": fdtget(path, UART15_PATH, "status", "s"),
+        "compatible": fdtget(path, GAMEPAD_PATH, "compatible", "s"),
+        "gamepad_name": fdtget(path, GAMEPAD_PATH, "gamepad-name", "s"),
+        "gamepad_bus": fdtget(path, GAMEPAD_PATH, "gamepad-bus", "i"),
+        "gamepad_vid": fdtget(path, GAMEPAD_PATH, "gamepad-vid", "i"),
+        "gamepad_pid": fdtget(path, GAMEPAD_PATH, "gamepad-pid", "i"),
+        "gamepad_rev": fdtget(path, GAMEPAD_PATH, "gamepad-rev", "i"),
+        "axis_range": fdtget(path, GAMEPAD_PATH, "axis-range", "i"),
+        "enable_gpios": fdtget(path, GAMEPAD_PATH, "enable-gpios", "i"),
+        "pinctrl_names": fdtget(path, GAMEPAD_PATH, "pinctrl-names", "s"),
+        "vdd_supply": fdtget(path, GAMEPAD_PATH, "vdd-supply", "x"),
+    }
+    expect = {
+        "uart15_status": "okay",
+        "compatible": "retroidpocket,rsinput",
+        "gamepad_name": "RetroidPocket Gamepad",
+        "gamepad_bus": "3",
+        "gamepad_vid": str(0x2020),
+        "gamepad_pid": str(0x3001),
+        "gamepad_rev": "1",
+        "axis_range": "1024",
+        "pinctrl_names": "default",
+    }
+    bad = [f"{key}: got {facts[key]!r} want {want!r}" for key, want in expect.items() if facts[key] != want]
+    cells = facts["enable_gpios"].split()
+    # phandle, gpio 12, GPIO_ACTIVE_HIGH (0). The phandle number is assigned by dtc.
+    if len(cells) != 3 or cells[1] != "12" or cells[2] != "0":
+        bad.append(f"enable-gpios: got {facts['enable_gpios']!r}")
+    if not facts["vdd_supply"] or facts["vdd_supply"] == "0":
+        bad.append("vdd-supply phandle is empty")
+    for node, (label, code) in PADDLE_CODES.items():
+        got_label = fdtget(path, node, "label", "s")
+        got_code = fdtget(path, node, "linux,code", "i")
+        facts[node] = f"{got_label}={got_code}"
+        if got_label != label or got_code != str(code):
+            bad.append(f"{node}: got {got_label}={got_code} want {label}={code}")
+    if bad:
+        die("DTB gamepad node mismatch:\n" + "\n".join(bad))
+    print("dtc/fdtget gamepad node:", flush=True)
+    for key, value in facts.items():
+        print(f"  {key}={value}", flush=True)
+    return facts
 
 
 def check_image(path: Path) -> None:
@@ -388,7 +485,7 @@ def pack_modules(modroot: Path, dest: Path) -> int:
 def build(work: Path) -> None:
     if work == REPO or REPO in work.parents or work in REPO.parents:
         die(f"WORK_DIR {work} must stay outside the git checkout {REPO}")
-    for tool in ("curl", "tar", "patch", "make", "zstd", "bc", "bison", "flex"):
+    for tool in ("curl", "tar", "patch", "make", "zstd", "bc", "bison", "flex", "dtc", "fdtget"):
         if shutil.which(tool) is None:
             die(f"{tool} is not installed")
     pins = load_pins(PINS_PATH)
@@ -455,7 +552,13 @@ def build(work: Path) -> None:
     if not image.is_file() or not dtb.is_file():
         die("Image or DTB was not produced")
     check_image(image)
-    check_dtb(dtb)
+    gamepad = check_dtb(dtb)
+    system_map = src / "System.map"
+    if not system_map.is_file() or "rsinput_probe" not in system_map.read_text(encoding="utf-8"):
+        die("System.map has no rsinput_probe; the driver is not linked into Image")
+    image_blob = image.read_bytes()
+    if b"retroidpocket,rsinput" not in image_blob:
+        die("Image is missing the retroidpocket,rsinput match string")
     mod_install = work / "modules"
     if mod_install.exists():
         shutil.rmtree(mod_install)
@@ -496,6 +599,15 @@ def build(work: Path) -> None:
         ("make_seconds", str(make_seconds)),
         ("panel_compatible", "retroidpocket,rp6-panel"),
         ("panel_fallback", "visionox,vtdr6130"),
+        ("gamepad_compatible", gamepad["compatible"]),
+        ("gamepad_name", gamepad["gamepad_name"]),
+        ("gamepad_bus", gamepad["gamepad_bus"]),
+        ("gamepad_vid", gamepad["gamepad_vid"]),
+        ("gamepad_pid", gamepad["gamepad_pid"]),
+        ("gamepad_rev", gamepad["gamepad_rev"]),
+        ("gamepad_axis_range", gamepad["axis_range"]),
+        ("gamepad_driver", "builtin"),
+        ("gamepad_device_test", "not-run"),
         ("extra_firmware", "empty"),
         ("qemu_dtb", "not-loaded"),
         ("virt_drivers", "virtio-blk-pci-mmio-pl011-builtin"),
@@ -526,8 +638,40 @@ def self_test() -> None:
     header = PATCHES[0].read_text(encoding="utf-8")
     if "Still open" not in header:
         die("DTS patch header does not list still-open nodes")
-    if 'compatible = "gamepad,rsinput"' not in header:
-        die("DTS patch header does not quote the gamepad compatible")
+    if 'compatible = "gamepad,rsinput"' not in header and "gamepad,rsinput" not in header:
+        die("DTS patch header does not record the legacy gamepad compatible")
+    if "This patch does not create the node" not in header:
+        die("DTS patch header still claims this patch creates the gamepad node")
+    driver = PATCHES[2].read_text(encoding="utf-8")
+    if "SPDX-License-Identifier: GPL-2.0-only" not in driver.split("---", 1)[0]:
+        die("rsinput patch is not marked GPL-2.0-only")
+    if "Copyright (C) 2024 Teguh Sobirin" not in driver:
+        die("rsinput patch dropped the upstream copyright")
+    if 'compatible = "retroidpocket,rsinput"' not in driver:
+        die("rsinput driver patch does not match retroidpocket,rsinput")
+    driver_diff = driver.split("--- a/", 1)[1]
+    if "qcom_spmi_haptics" in driver_diff:
+        die("rsinput patch pulls in the out-of-tree haptics hook")
+    board = PATCHES[3].read_text(encoding="utf-8")
+    for needle in (
+        'compatible = "retroidpocket,rsinput";',
+        'gamepad-name = "RetroidPocket Gamepad";',
+        "gamepad-bus = <0x0003>;",
+        "gamepad-vid = <0x2020>;",
+        "gamepad-pid = <0x3001>;",
+        "gamepad-rev = <0x0001>;",
+        "vdd-supply = <&vreg_bob2>;",
+        "enable-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;",
+        "pinctrl-0 = <&mcu_en_active>;",
+        'pinctrl-names = "default";',
+        "axis-range = <1024>;",
+        'status = "okay";',
+    ):
+        if needle not in board:
+            die(f"gamepad DTS patch is missing {needle}")
+    diff = board.split("--- a/", 1)[1]
+    if "boot-gpios" in diff or "invert-x" in diff:
+        die("gamepad DTS patch adds a property the source node does not have")
     if "retroidpocket,rp6-panel" not in header or "vtdr6130,rp6" not in header:
         die("DTS patch header does not record the panel compatible choice")
     if "qemu-system-aarch64" not in header:
@@ -536,6 +680,11 @@ def self_test() -> None:
     if "vdd28" not in driver:
         die("panel patch does not mention vdd28")
     fragment = FRAGMENT.read_text(encoding="utf-8")
+    if "CONFIG_JOYSTICK_RSINPUT=y" not in fragment:
+        die("fragment does not build the gamepad driver in")
+    kernel_workflow = (REPO / ".github" / "workflows" / "kernel.yml").read_text(encoding="utf-8")
+    if 'branches: [main, "cursor/**"]' not in kernel_workflow:
+        die("kernel workflow does not run on cursor branches")
     if 'CONFIG_EXTRA_FIRMWARE=""' not in fragment:
         die("fragment does not keep EXTRA_FIRMWARE empty")
     if ".mbn" in fragment or ".fw" in fragment:

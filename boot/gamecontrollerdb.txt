@@ -1,0 +1,10 @@
+# Retroid Pocket 6 UART gamepad, name "RetroidPocket Gamepad".
+# evdev id from the device tree: bus 0x0003, vendor 0x2020, product 0x3001,
+# version 0x0001. SDL stores this GUID with the name CRC cleared.
+# Button and axis indices are SDL's Linux evdev scan of the codes the
+# rsinput driver reports: BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST,
+# BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR,
+# BTN_DPAD_UP/DOWN/LEFT/RIGHT, then ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ.
+# SDL 3.2 generates the same mapping from those codes. SDL2 does not.
+# The rear paddles are a separate gpio-keys device and are not on this line.
+03000000202000000130000001000000,RetroidPocket Gamepad,a:b0,b:b1,x:b2,y:b3,back:b6,start:b7,guide:b8,leftshoulder:b4,rightshoulder:b5,leftstick:b9,rightstick:b10,lefttrigger:a2,righttrigger:a5,leftx:a0,lefty:a1,rightx:a3,righty:a4,dpup:b11,dpdown:b12,dpleft:b13,dpright:b14,platform:Linux,

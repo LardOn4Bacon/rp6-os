@@ -14,6 +14,8 @@ The SD card follows OpenABL 1.2's Boot Loader Specification scan and Armada's ES
 
 A public document named Spades Port `PORTING.md` was not found while writing PLATFORM.md. If that write-up shows up, add it here before any of its device-tree or boot text is reused.
 
+The UART gamepad driver in `kernel/patches/0003-input-rsinput-gamepad.patch` is Teguh Sobirin's `rsinput.c` from RetroidPocket/linux `retroidpocket/v7.3` at `2209a42da1a891d0d140293f5831c50e4aa9cc61`. SPDX GPL-2.0-only. Copyright (C) 2024 Teguh Sobirin. The binding file in that patch is SPDX GPL-2.0-only OR BSD-2-Clause. The RP6 node in `kernel/patches/0004-arm64-dts-qcom-rp6-uart-gamepad.patch` is from that tree's `qcs8550-retroidpocket-common.dtsi` and `qcs8550-retroidpocket-rp6.dts`, SPDX BSD-3-Clause, copyright Teguh Sobirin. ROCKNIX's force-feedback follow-ups are not included.
+
 ## Gamescope, FEX, and SwiftShader
 
 `overlay/gui-wm/gamescope` is Gentoo's `gamescope-3.17.1.ebuild` (GPL-2, copyright Gentoo Authors) with `~arm64` added. The patches under `files/` are Gentoo's, written by James Le Cuirot, so the release tarball builds without git submodules. Upstream is ValveSoftware/gamescope, BSD-2.
@@ -26,4 +28,4 @@ The Steam client is not in this repository. `scripts/fetch_steam_client.py` down
 
 ## Kernel patches
 
-`kernel/patches/` is GPL-2.0-only for the panel driver change and BSD-3-Clause for the board devicetree change, matching the files those patches edit. The Pocket 6 panel node takes its DSI port, reset gpio, and regulator phandles from Retroid's published `qcs8550-retroidpocket-rp6.dts` (SPDX BSD-3-Clause, copyright Teguh Sobirin). The two rear-paddle GPIOs and their keycodes are from ROCKNIX's `qcs8550-retroidpocket-rp6.dts` (SPDX BSD-3-Clause, copyright ROCKNIX). ROCKNIX's linux package file is SPDX GPL-2.0-or-later, and the package license line is GPL-2.0-only. The gamepad node quoted in the board patch header is from ROCKNIX's `qcs8550-ayn-common.dtsi` (SPDX BSD-3-Clause, copyright Teguh Sobirin). None of those files are copied in whole. No firmware blob is added.
+`kernel/patches/` is GPL-2.0-only for the panel driver change and BSD-3-Clause for the board devicetree change, matching the files those patches edit. The Pocket 6 panel node takes its DSI port, reset gpio, and regulator phandles from Retroid's published `qcs8550-retroidpocket-rp6.dts` (SPDX BSD-3-Clause, copyright Teguh Sobirin). The two rear-paddle GPIOs and their keycodes are from ROCKNIX's `qcs8550-retroidpocket-rp6.dts` (SPDX BSD-3-Clause, copyright ROCKNIX). ROCKNIX's linux package file is SPDX GPL-2.0-or-later, and the package license line is GPL-2.0-only. The gamepad node quoted in the board patch header is from ROCKNIX's `qcs8550-ayn-common.dtsi` (SPDX BSD-3-Clause, copyright Teguh Sobirin). That AYN node is not instantiated. The node this tree builds is the Retroid one named in the credits above. None of those files are copied in whole. No firmware blob is added.

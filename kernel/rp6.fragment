@@ -44,8 +44,13 @@ CONFIG_DRM_PANEL_VISIONOX_VTDR6130=m
 CONFIG_BACKLIGHT_PWM=m
 
 # Rear paddles are gpio-keys. The touchscreen compatible focaltech,ft5426
-# is in edt-ft5x06.
+# is in edt-ft5x06. The built-in UART gamepad is rsinput, built in so
+# the evdev node exists without a module load. SERIAL_DEV_BUS is built
+# in with it. The GENI console already needs that bus.
 CONFIG_INPUT_EVDEV=y
+CONFIG_INPUT_JOYSTICK=y
+CONFIG_JOYSTICK_RSINPUT=y
+CONFIG_SERIAL_DEV_BUS=y
 CONFIG_KEYBOARD_GPIO=y
 CONFIG_INPUT_TOUCHSCREEN=y
 CONFIG_TOUCHSCREEN_EDT_FT5X06=m
