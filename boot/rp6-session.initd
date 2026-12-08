@@ -14,6 +14,9 @@
 # Steam's -gamepadui is the current Big Picture / Deck UI flag.
 # QEMU virt (compatible linux,dummy-virt) uses --backend headless and
 # does not download Steam. The client prints RP6OS_SESSION_UP.
+# That boot is -display none, so tty1 has no reader. agetty would return
+# without running the login, and rp6-ready would power off. The virt
+# path starts the same user script with su and waits for it.
 #
 # If /usr/bin/gamescope is absent, this returns immediately so the stage
 # image's qemu-boot still reaches RP6OS_READY.
@@ -35,6 +38,13 @@ start() {
 	if [ -x /etc/init.d/elogind ]; then
 		rc-service elogind start
 	fi
+	# QEMU virt's serial console is ttyAMA0. tty1 exists and is a char
+	# device, but -display none gives agetty nothing to log in on.
+	if rp6_qemu_virt; then
+		printf 'RP6OS_SESSION_QEMU_SU\n' >/dev/console
+		su - gamer -c /usr/libexec/rp6-session-user
+		return $?
+	fi
 	if [ -c /dev/tty1 ]; then
 		agetty --autologin gamer --noclear tty1 linux
 		return $?
@@ -42,4 +52,12 @@ start() {
 	printf 'RP6OS_SESSION_NO_TTY1\n' >/dev/console
 	su - gamer -c /usr/libexec/rp6-session-user
 	return $?
+}
+
+rp6_qemu_virt() {
+	compat=/sys/firmware/devicetree/base/compatible
+	if [ ! -r "$compat" ]; then
+		return 1
+	fi
+	tr '\0' '\n' <"$compat" | grep -a -qx 'linux,dummy-virt'
 }

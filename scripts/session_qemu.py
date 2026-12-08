@@ -382,6 +382,8 @@ def self_test() -> None:
     init = (REPO / "boot" / "rp6-session.initd").read_text(encoding="utf-8")
     if "RP6OS_SESSION_DEFERRED" not in init or "agetty --autologin gamer" not in init:
         die("session service drifted")
+    if "RP6OS_SESSION_QEMU_SU" not in init:
+        die("qemu virt still waits on tty1")
     if "fastboot" in init.casefold() or "fastboot" in user.casefold():
         die("session names fastboot")
     print("session-qemu self-test ok", flush=True)
