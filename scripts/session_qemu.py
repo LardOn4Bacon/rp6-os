@@ -57,7 +57,7 @@ def work_dir() -> Path:
 def ensure_root() -> None:
     if os.geteuid() == 0:
         return
-    kept = "WORK_DIR,BINHOST_DIR,ROOTFS,KERNEL_DIR,GH_TOKEN,GITHUB_REPOSITORY,RP6_SESSION_TIMEOUT"
+    kept = "WORK_DIR,BINHOST_DIR,ROOTFS,KERNEL_DIR,GH_TOKEN,GITHUB_REPOSITORY,RP6_SESSION_TIMEOUT,QEMU_LAVAPIPE_DIR"
     os.execvp("sudo", ["sudo", f"--preserve-env={kept}", sys.executable, *sys.argv])
 
 
@@ -310,8 +310,12 @@ def fetch_kernel(work: Path) -> Path:
 
 
 def emerge_binpkgs(work: Path) -> Path:
+    lavapipe = os.environ.get("QEMU_LAVAPIPE_DIR", "").strip()
+    if not lavapipe:
+        die("QEMU_LAVAPIPE_DIR is not set")
     env = os.environ.copy()
     env["WORK_DIR"] = str(work)
+    env["QEMU_LAVAPIPE_DIR"] = lavapipe
     proc = subprocess.run([sys.executable, str(REPO / "scripts" / "binhost.py"), "install"], env=env)
     if proc.returncode != 0:
         die("binhost install failed before the session boot")
