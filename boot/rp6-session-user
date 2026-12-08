@@ -20,7 +20,9 @@ set -u
 
 console=/dev/console
 log() {
-	printf '%s\n' "$1" >"$console"
+	if ! printf '%s\n' "$1" >"$console" 2>/dev/null; then
+		printf '%s\n' "$1" >&2
+	fi
 }
 
 log "RP6OS_SESSION_USER=$(id -un)"
@@ -53,7 +55,10 @@ if [ "$qemu" -eq 1 ]; then
 		chmod 700 "$XDG_RUNTIME_DIR"
 	fi
 	# A few seconds, then the client exits and gamescope follows.
-	exec gamescope --backend headless -W 1280 -H 720 -- /usr/libexec/rp6-session-marker >"$console" 2>&1
+	if [ -w "$console" ]; then
+		exec gamescope --backend headless -W 1280 -H 720 -- /usr/libexec/rp6-session-marker >"$console" 2>&1
+	fi
+	exec gamescope --backend headless -W 1280 -H 720 -- /usr/libexec/rp6-session-marker
 fi
 
 steam_root=${HOME}/.local/share/Steam
@@ -63,4 +68,7 @@ if [ ! -f "$steam_root/.rp6-steam-ready" ]; then
 fi
 
 export PATH="${HOME}/.local/bin:${PATH}"
-exec gamescope -e -- steam -gamepadui >"$console" 2>&1
+if [ -w "$console" ]; then
+	exec gamescope -e -- steam -gamepadui >"$console" 2>&1
+fi
+exec gamescope -e -- steam -gamepadui
