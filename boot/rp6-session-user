@@ -1,0 +1,79 @@
+#!/bin/sh
+# Session body for user gamer. login (or su) has already started, so
+# elogind's PAM module has had a chance to set XDG_RUNTIME_DIR and XDG_SEAT.
+#
+# Device, Steam present:
+#   gamescope -e -- steam -gamepadui
+# gamescope 3.17.1 src/main.cpp: -e / --steam is "enable Steam integration".
+# steam -gamepadui is Steam's Big Picture UI (the Deck UI). Same flags as
+# Valve's gamescope headless examples in 2025-2026.
+#
+# Device, Steam absent: the bootstrap, which downloads Valve's arm64 client.
+# It does not start gamescope. The next login finds the client and enters
+# Big Picture.
+#
+# QEMU virt: gamescope --backend headless for a few seconds. No Steam download.
+# The ICD is lavapipe from a test-only Mesa. Turnip is not installed in
+# that root. VK_DRIVER_FILES hides every other ICD. The device image does
+# not install lavapipe.
+
+set -u
+
+console=/dev/console
+log() {
+	if ! printf '%s\n' "$1" >"$console" 2>/dev/null; then
+		printf '%s\n' "$1" >&2
+	fi
+}
+
+log "RP6OS_SESSION_USER=$(id -un)"
+log "RP6OS_SESSION_SEAT=${XDG_SEAT:-none}"
+log "RP6OS_SESSION_RUNTIME=${XDG_RUNTIME_DIR:-none}"
+
+qemu=0
+compat=/sys/firmware/devicetree/base/compatible
+if [ -r "$compat" ] && tr '\0' '\n' <"$compat" | grep -a -qx 'linux,dummy-virt'; then
+	qemu=1
+fi
+
+if [ "$qemu" -eq 1 ]; then
+	icd=""
+	for candidate in /usr/share/vulkan/icd.d/lvp_icd.*.json; do
+		if [ -f "$candidate" ]; then
+			icd=$candidate
+		fi
+	done
+	if [ -z "$icd" ]; then
+		log "RP6OS_SESSION_FAIL reason=no-lavapipe-icd"
+		exit 1
+	fi
+	export VK_DRIVER_FILES="$icd"
+	# su does not always get elogind's runtime directory. gamescope's
+	# headless backend still wants a private directory for its socket.
+	if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "${XDG_RUNTIME_DIR}" ]; then
+		export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+		mkdir -p "$XDG_RUNTIME_DIR"
+		chmod 700 "$XDG_RUNTIME_DIR"
+	fi
+	# Printed before gamescope initializes its backend. Lavapipe can
+	# select a device and still fail vkAllocateMemory for an exportable
+	# image, so this boot does not claim a finished composite.
+	log "RP6OS_SESSION_LAUNCH"
+	log "RP6OS_SESSION_ARGV=gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui"
+	if [ -w "$console" ]; then
+		exec gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui >"$console" 2>&1
+	fi
+	exec gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui
+fi
+
+steam_root=${HOME}/.local/share/Steam
+if [ ! -f "$steam_root/.rp6-steam-ready" ]; then
+	log "RP6OS_SESSION_BOOTSTRAP"
+	exec /usr/libexec/rp6-steam-bootstrap
+fi
+
+export PATH="${HOME}/.local/bin:${PATH}"
+if [ -w "$console" ]; then
+	exec gamescope -e -- steam -gamepadui >"$console" 2>&1
+fi
+exec gamescope -e -- steam -gamepadui

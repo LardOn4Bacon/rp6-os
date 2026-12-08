@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="project">
+		<email>rp6-os@localhost</email>
+		<name>rp6-os</name>
+	</maintainer>
+	<upstream>
+		<remote-id type="github">FEX-Emu/FEX</remote-id>
+	</upstream>
+	<longdescription>
+		Simplified from the Asahi overlay app-emulation/FEX ebuild (GPL-2,
+		Asahi overlay authors). Thunks and FEXConfig are off. The x86-64
+		rootfs is fetched at install time, not built into this package.
+	</longdescription>
+</pkgmetadata>

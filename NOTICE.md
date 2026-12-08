@@ -12,6 +12,16 @@ rp6-os depends on work it did not do. Names, licenses, and links are collected i
 
 A public document named Spades Port `PORTING.md` was not found while writing PLATFORM.md. If that write-up shows up, add it here before any of its device-tree or boot text is reused.
 
+## Gamescope, FEX, and SwiftShader
+
+`overlay/gui-wm/gamescope` is Gentoo's `gamescope-3.17.1.ebuild` (GPL-2, copyright Gentoo Authors) with `~arm64` added. The patches under `files/` are Gentoo's, written by James Le Cuirot, so the release tarball builds without git submodules. Upstream is ValveSoftware/gamescope, BSD-2.
+
+`overlay/app-emulation/FEX` follows the Asahi overlay's FEX-2610 ebuild (GPL-2, Asahi overlay authors), including the vendored commit ids for rpmalloc, jemalloc, cpp-optparse, and unordered_dense. The ioctl emulator also needs `FEX-Emu/drm-headers` at `3e498369`, the submodule pin of tag FEX-2610. Those headers are MIT UAPI copies. Upstream FEX is MIT. Thunks are not built. The x86-64 rootfs is fetched from `https://rootfs.fex-emu.gg/RootFS_links.json` and is not committed.
+
+The QEMU session test installs a second Mesa, built with lavapipe against Gentoo's llvm:22 binpkg. That binhost is not the device binhost, and its ICD is not the device default. The device Mesa stays `-llvm` with freedreno and Turnip. SwiftShader is not used: it does not advertise the dma-buf and robustness2 extensions gamescope requires.
+
+The Steam client is not in this repository. `scripts/fetch_steam_client.py` downloads it from `https://client-update.fastly.steamstatic.com/steam_client_linuxarm64`. Those bytes are proprietary, under Valve's Steam Subscriber Agreement.
+
 ## Kernel patches
 
 `kernel/patches/` is GPL-2.0-only for the panel driver change and BSD-3-Clause for the board devicetree change, matching the files those patches edit. The Pocket 6 panel node takes its DSI port, reset gpio, and regulator phandles from Retroid's published `qcs8550-retroidpocket-rp6.dts` (SPDX BSD-3-Clause, copyright Teguh Sobirin). The two rear-paddle GPIOs and their keycodes are from ROCKNIX's `qcs8550-retroidpocket-rp6.dts` (SPDX BSD-3-Clause, copyright ROCKNIX). ROCKNIX's linux package file is SPDX GPL-2.0-or-later, and the package license line is GPL-2.0-only. The gamepad node quoted in the board patch header is from ROCKNIX's `qcs8550-ayn-common.dtsi` (SPDX BSD-3-Clause, copyright Teguh Sobirin). None of those files are copied in whole. No firmware blob is added.

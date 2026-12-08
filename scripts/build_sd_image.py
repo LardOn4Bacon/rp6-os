@@ -828,6 +828,9 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         print("disk before copy", flush=True)
         run(["df", "-h", str(work)])
         install_ready_service(root)
+        from session_install import install as install_session
+
+        install_session(root)
         print("copy root slot A", flush=True)
         xattrs = rsync_root(root, slot_a)
         print("copy root slot B", flush=True)
@@ -1061,6 +1064,11 @@ def self_test() -> None:
         die("sd-image workflow names fastboot")
     if "qemu-boot:" not in workflow or "scripts/qemu_boot.py" not in workflow:
         die("sd-image workflow does not boot the image")
+    session = (REPO / "boot" / "rp6-session-user").read_text(encoding="utf-8")
+    if "gamescope -e -- steam -gamepadui" not in session or "--backend headless" not in session:
+        die("session command drifted")
+    if "fastboot" in (REPO / "boot" / "rp6-session.initd").read_text(encoding="utf-8").casefold():
+        die("session service names fastboot")
     print("self-test ok", flush=True)
 
 

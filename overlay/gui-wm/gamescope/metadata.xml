@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="project">
+		<email>rp6-os@localhost</email>
+		<name>rp6-os</name>
+	</maintainer>
+	<upstream>
+		<remote-id type="github">ValveSoftware/gamescope</remote-id>
+	</upstream>
+	<longdescription>
+		Packaged from Gentoo's gamescope-3.17.1 ebuild with an arm64 keyword.
+		Upstream is Valve's gamescope, BSD-2.
+	</longdescription>
+</pkgmetadata>
