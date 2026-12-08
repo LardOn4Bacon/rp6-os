@@ -1,0 +1,37 @@
+#!/sbin/openrc-run
+# Default-runlevel marker. CI reads RP6OS_READY from the serial console.
+# The Pocket 6 stays up. QEMU virt is powered off after the marker so
+# the runner can finish; that branch matches the virt devicetree only.
+
+description="Print the rp6-os ready marker"
+
+depend() {
+	after local
+}
+
+rp6_qemu_virt() {
+	compat=/sys/firmware/devicetree/base/compatible
+	if [ ! -r "$compat" ]; then
+		return 1
+	fi
+	# The property is NUL-separated. QEMU virt's compatible is this one string.
+	tr '\0' '\n' < "$compat" | grep -a -qx 'linux,dummy-virt'
+}
+
+start() {
+	slot=unknown
+	if [ -s /etc/rp6-os-slot ]; then
+		read -r slot < /etc/rp6-os-slot
+	fi
+	printf 'RP6OS_READY\n' > /dev/console
+	printf 'RP6OS_SLOT=%s\n' "$slot" > /dev/console
+	if rp6_qemu_virt; then
+		sync
+		sleep 1
+		if mountpoint -q /boot/efi; then
+			umount /boot/efi
+		fi
+		poweroff -f
+	fi
+	return 0
+}

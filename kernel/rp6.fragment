@@ -20,6 +20,23 @@ CONFIG_VFAT_FS=y
 CONFIG_NLS_CODEPAGE_437=y
 CONFIG_NLS_ISO8859_1=y
 
+# QEMU virt (-M virt) needs a virtio disk and a PL011 console. arm64
+# defconfig for the pinned tree already builds these in, and so does
+# the generic ECAM PCI host virt uses. They are repeated here so a
+# later defconfig cannot turn them into modules or off. There is no
+# initramfs, so the disk and ext4 have to be built in. Nothing in the
+# Pocket 6 devicetree binds them: the board UART is GENI, which
+# defconfig already builds with its console. PL011 does not register a
+# console unless a PL011 node exists. The device path still leaves
+# console= unset and uses the board DTB's stdout-path.
+CONFIG_PCI=y
+CONFIG_PCI_HOST_GENERIC=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_MMIO=y
+CONFIG_SERIAL_AMBA_PL011=y
+CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+
 # DRM msm and the in-tree Visionox driver that binds retroidpocket,rp6-panel.
 CONFIG_DRM=m
 CONFIG_DRM_MSM=m
