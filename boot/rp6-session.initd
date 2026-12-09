@@ -46,8 +46,11 @@ start() {
 		return 0
 	fi
 	printf 'RP6OS_SESSION_START\n' >/dev/console
+	# elogind can wait on a seat. Cap it so a missing GPU does not
+	# freeze the default runlevel before the session script's own
+	# fallback. timeout is coreutils, already in the stage.
 	if [ -x /etc/init.d/elogind ]; then
-		rc-service elogind start
+		timeout 20 rc-service elogind start || printf 'RP6OS_ELOGIND_TIMEOUT\n' >/dev/console
 	fi
 	# QEMU virt's serial console is ttyAMA0. tty1 exists and is a char
 	# device, but -display none gives agetty nothing to log in on.

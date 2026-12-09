@@ -57,6 +57,8 @@ def install_files(root: Path) -> None:
         REPO / "boot" / "rp6-session-marker": libexec / "rp6-session-marker",
         REPO / "boot" / "rp6-diag.initd": root / "etc" / "init.d" / "rp6-diag",
         REPO / "boot" / "rp6-diag": libexec / "rp6-diag",
+        REPO / "boot" / "rp6-firmware.initd": root / "etc" / "init.d" / "rp6-firmware",
+        REPO / "boot" / "rp6-firmware": libexec / "rp6-firmware",
         REPO / "scripts" / "fetch_steam_client.py": libexec / "rp6-steam-bootstrap",
         REPO / "scripts" / "fetch_fex_rootfs.py": libexec / "rp6-fetch-fex-rootfs",
     }
@@ -76,6 +78,15 @@ def install_files(root: Path) -> None:
     if diag_link.is_symlink() or diag_link.exists():
         diag_link.unlink()
     diag_link.symlink_to("/etc/init.d/rp6-diag")
+    fw_link = boot_level / "rp6-firmware"
+    if fw_link.is_symlink() or fw_link.exists():
+        fw_link.unlink()
+    fw_link.symlink_to("/etc/init.d/rp6-firmware")
+    modprobe = root / "etc" / "modprobe.d"
+    modprobe.mkdir(parents=True, exist_ok=True)
+    blacklist = modprobe / "rp6-remoteproc.conf"
+    blacklist.write_bytes((REPO / "boot" / "rp6-remoteproc.conf").read_bytes())
+    blacklist.chmod(0o644)
     quiet_tty1(root)
 
 

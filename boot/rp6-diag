@@ -4,9 +4,12 @@
 OpenRC starts this from the boot runlevel, before rp6-session. The early
 command writes dmesg, the kernel command line, and the slot before
 gamescope is started, so a session that hangs still leaves a folder.
-The daemon then records input for the button test and copies session
-logs out a few times. Shutdown flushes once more and the init script
-unmounts.
+The daemon records input for 60 seconds starting immediately, not
+after the session, and appends an OpenRC service line each time a
+service changes state. Every log file is synced as it is written.
+Shutdown flushes once more and the init script unmounts. Sysfs reads
+and mounts are bounded by timeout so a wedged power_supply or a stuck
+sync cannot hold the boot runlevel.
 
 The only directory this writes is /boot/efi/rp6os-logs. It does not
 rename Boot Loader Specification entries. rp6-ready is the only writer
@@ -35,12 +38,7 @@ RUN_DIR = Path("/run/rp6-diag")
 KEEP_BOOTS = 5
 MAX_FILE = 160 * 1024
 MAX_TREE = 4 * 1024 * 1024
-CAPTURE_MIN_SECONDS = 60
-# The first-test steps wait three minutes from power-on and then press
-# buttons. Stay open until the guest has been up for four minutes, and
-# always at least CAPTURE_MIN_SECONDS after the session starts, so that
-# test still lands in the file.
-CAPTURE_UNTIL_UPTIME = 240
+CAPTURE_SECONDS = 60
 PROMPT = (
     "press every button once, move both sticks fully, "
     "pull both triggers, press both rear paddles"
@@ -145,6 +143,7 @@ SESSION_STARTED = Path("/run/rp6/session.started")
 
 _released = False
 _stop = False
+_openrc_state: dict[str, str] = {}
 
 
 def console(line: str) -> None:
@@ -191,23 +190,25 @@ def mount_esp() -> str:
     """
     MOUNT.mkdir(parents=True, exist_ok=True)
     if mountpoint(MOUNT):
-        subprocess.run(["mount", "-o", "remount,sync,flush", str(MOUNT)], check=False)
+        subprocess.run(["timeout", "15", "mount", "-o", "remount,sync,flush", str(MOUNT)], check=False, timeout=20)
         return "remounted"
     found = subprocess.run(
-        ["findfs", f"LABEL={ESP_LABEL}"],
+        ["timeout", "10", "findfs", f"LABEL={ESP_LABEL}"],
         check=False,
         text=True,
         capture_output=True,
+        timeout=15,
     )
     device = (found.stdout or "").strip()
     if found.returncode != 0 or not device.startswith("/dev/"):
         return "absent"
     for options in ("sync,flush,umask=0077", "sync,umask=0077"):
         result = subprocess.run(
-            ["mount", "-t", "vfat", "-o", options, device, str(MOUNT)],
+            ["timeout", "15", "mount", "-t", "vfat", "-o", options, device, str(MOUNT)],
             check=False,
             text=True,
             capture_output=True,
+            timeout=20,
         )
         if result.returncode == 0:
             return "mounted"
@@ -218,8 +219,8 @@ def mount_esp() -> str:
 def umount_esp() -> None:
     if not mountpoint(MOUNT):
         return
-    os.sync()
-    subprocess.run(["umount", str(MOUNT)], check=False)
+    sync_bounded()
+    subprocess.run(["timeout", "15", "umount", str(MOUNT)], check=False, timeout=20)
 
 
 def log_root() -> Path:
@@ -260,6 +261,52 @@ def write_file(root: Path, path: Path, data: bytes) -> None:
 
 def write_text(root: Path, path: Path, text: str) -> None:
     write_file(root, path, text.encode("utf-8", "replace"))
+    sync_bounded()
+
+
+def sync_bounded() -> None:
+    """Push the FAT log out. A hung disk must not stall the caller."""
+    subprocess.run(["timeout", "10", "sync"], check=False, timeout=15)
+
+
+def stamp() -> str:
+    wall = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return f"uptime={uptime_seconds():.3f} wall={wall}"
+
+
+def read_sysfs(path: Path, limit: int = 512, seconds: int = 2) -> str:
+    """Read a sysfs file. A wedged power_supply returns empty instead of blocking."""
+    if not path.exists():
+        return ""
+    try:
+        proc = subprocess.run(
+            ["timeout", str(seconds), "dd", f"if={path}", f"bs={limit}", "count=1", "status=none"],
+            check=False,
+            capture_output=True,
+            timeout=seconds + 3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode != 0 and not proc.stdout:
+        return ""
+    data = proc.stdout[:limit]
+    if b"\x00" in data:
+        return ""
+    return data.decode("utf-8", "replace").strip()
+
+
+def append_line(root: Path, path: Path, line: str) -> None:
+    previous = ""
+    if path.is_file():
+        try:
+            previous = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            previous = ""
+    if previous and not previous.endswith("\n"):
+        previous += "\n"
+    if not line.endswith("\n"):
+        line += "\n"
+    write_text(root, path, previous + line)
 
 
 def tree_size(root: Path) -> int:
@@ -397,7 +444,7 @@ def sysfs_lines(root: Path, names: tuple[str, ...], limit: int = 80) -> str:
             if name not in names:
                 continue
             path = Path(dirpath) / name
-            text = read_text(path, 512)
+            text = read_sysfs(path, 512)
             if not text:
                 continue
             lines.append(f"{path.relative_to(root)}: {text.replace(chr(10), ' | ')}")
@@ -433,20 +480,28 @@ def drm_text() -> str:
 
 
 def battery_sample() -> str:
+    """Every power_supply node, not only type=Battery.
+
+    pmic_glink may be absent until the ADSP firmware is loaded, so a
+    missing class is recorded rather than waited on. Each attribute
+    read is capped at 2 seconds.
+    """
     root = Path("/sys/class/power_supply")
     if not root.is_dir():
-        return "capacity=none"
+        return "power_supply=none"
     parts: list[str] = []
     for supply in sorted(root.iterdir()):
-        kind = read_text(supply / "type", 64)
-        if kind.casefold() != "battery":
+        if not supply.is_dir():
             continue
-        capacity = read_text(supply / "capacity", 32) or "none"
-        status = read_text(supply / "status", 32) or "none"
-        voltage = read_text(supply / "voltage_now", 32) or "none"
-        parts.append(f"{supply.name} capacity={capacity} status={status} voltage_uv={voltage}")
+        kind = read_sysfs(supply / "type", 64) or "none"
+        capacity = read_sysfs(supply / "capacity", 32) or "none"
+        status = read_sysfs(supply / "status", 32) or "none"
+        voltage = read_sysfs(supply / "voltage_now", 32) or "none"
+        parts.append(
+            f"{supply.name} type={kind} capacity={capacity} status={status} voltage_uv={voltage}"
+        )
     if not parts:
-        return "capacity=none"
+        return "power_supply=none"
     return "; ".join(parts)
 
 
@@ -483,6 +538,75 @@ def network_text() -> str:
     return head + "\n".join(lines) + "\n"
 
 
+def firmware_list_text() -> str:
+    lines: list[str] = []
+    seen: set[str] = set()
+    for root in (Path("/lib/firmware"), Path("/usr/lib/firmware")):
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(dirnames)
+            for name in sorted(filenames):
+                rel = (Path(dirpath) / name).relative_to(root).as_posix()
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                lines.append(rel)
+                if len(lines) >= 4000:
+                    lines.append("truncated")
+                    return "\n".join(lines) + "\n"
+    if not lines:
+        return "firmware-list: none\n"
+    return "\n".join(lines) + "\n"
+
+
+def rc_status_text() -> str:
+    body = command_output(["timeout", "5", "rc-status", "-a"])
+    if not body.strip():
+        body = "rc-status: empty\n"
+    return "rc-status -a\n" + body
+
+
+def firmware_copy_text() -> str:
+    path = Path("/run/rp6-firmware/status")
+    text = read_text(path, 8192)
+    if not text:
+        return "firmware-copy: absent\n"
+    return text + "\n"
+
+
+def openrc_states() -> dict[str, str]:
+    found: dict[str, str] = {}
+    base = Path("/run/openrc")
+    for state in ("starting", "started", "stopping", "failed", "inactive", "wasinactive", "crashed"):
+        directory = base / state
+        if not directory.is_dir():
+            continue
+        try:
+            names = list(directory.iterdir())
+        except OSError:
+            continue
+        for child in names:
+            found[child.name] = state
+    return found
+
+
+def log_openrc(root: Path, boot: Path, previous: dict[str, str]) -> dict[str, str]:
+    current = openrc_states()
+    for name in sorted(set(previous) | set(current)):
+        old = previous.get(name)
+        new = current.get(name)
+        if old == new:
+            continue
+        if old is None:
+            append_line(root, boot / "openrc.txt", f"{stamp()} state={new} service={name}")
+        elif new is None:
+            append_line(root, boot / "openrc.txt", f"{stamp()} from={old} to=gone service={name}")
+        else:
+            append_line(root, boot / "openrc.txt", f"{stamp()} from={old} to={new} service={name}")
+    return current
+
+
 def hardware_snapshot(root: Path, boot: Path, slot: str) -> None:
     dmesg = dmesg_text()
     write_text(root, boot / "dmesg.txt", dmesg)
@@ -508,6 +632,14 @@ def hardware_snapshot(root: Path, boot: Path, slot: str) -> None:
     write_text(root, boot / "rfkill.txt", sysfs_lines(Path("/sys/class/rfkill"), ("name", "type", "state", "hard", "soft")))
     write_text(root, boot / "network.txt", network_text())
     append_battery(root, boot, "boot")
+    write_text(root, boot / "firmware-list.txt", firmware_list_text())
+    write_text(root, boot / "firmware-copy.txt", firmware_copy_text())
+    write_text(root, boot / "rc-status.txt", rc_status_text())
+    write_text(
+        root,
+        boot / "input.txt",
+        PROMPT + "\ncapture: not started\n",
+    )
 
 
 def tail_copy(root: Path, boot: Path, source: Path, dest_name: str) -> None:
@@ -760,6 +892,7 @@ def open_nodes(already: set[str]) -> list[tuple[int, str, str]]:
 
 
 def capture(root: Path, boot: Path) -> None:
+    global _openrc_state
     lines = [
         PROMPT,
         "axes: ABS_X ABS_Y left stick, ABS_RX ABS_RY right stick, "
@@ -783,10 +916,8 @@ def capture(root: Path, boot: Path) -> None:
         except OSError as exc:
             lines.append(f"uinput: emit failed {exc.errno}")
     started = time.monotonic()
-    uptime = uptime_seconds()
-    remain = max(0.0, CAPTURE_UNTIL_UPTIME - uptime)
-    deadline = started + max(float(CAPTURE_MIN_SECONDS), remain)
-    lines.append(f"capture-window seconds={deadline - started:.0f}")
+    deadline = started + float(CAPTURE_SECONDS)
+    lines.append(f"capture-window seconds={CAPTURE_SECONDS}")
     buffers = {fd: b"" for fd, _name, _key in opened}
     names = {fd: name for fd, name, _key in opened}
     seen = 0
@@ -796,11 +927,13 @@ def capture(root: Path, boot: Path) -> None:
     try:
         while time.monotonic() < deadline and not _stop:
             now = time.monotonic()
+            _openrc_state = log_openrc(root, boot, _openrc_state)
             if now >= next_flush:
                 flush_n += 1
                 flush_session(root, boot, f"flush {flush_n}")
                 write_text(root, boot / "input.txt", "\n".join(lines) + "\n")
-                next_flush = now + 60
+                write_text(root, boot / "rc-status.txt", rc_status_text())
+                next_flush = now + 30
             for fd, name, _key in open_nodes(known):
                 buffers[fd] = b""
                 names[fd] = name
@@ -873,14 +1006,17 @@ def early() -> int:
     boot.mkdir(parents=True, exist_ok=True)
     prune_boots(root)
     hardware_snapshot(root, boot, slot)
-    os.sync()
+    log_openrc(root, boot, {})
+    if not (boot / "openrc.txt").is_file():
+        append_line(root, boot / "openrc.txt", f"{stamp()} state=unknown service=none")
+    sync_bounded()
     mark_state("boot", f"{boot}\n")
     console(f"RP6OS_DIAG_EARLY boot={number} slot={slot}")
     return 0
 
 
 def daemon() -> int:
-    global _released
+    global _released, _openrc_state
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
     esp = read_text(RUN_DIR / "esp", 32)
@@ -894,22 +1030,24 @@ def daemon() -> int:
     if not inside_log(root, boot):
         mark_state("capture-done", "bad-boot\n")
         return 0
-    deadline = time.monotonic() + 180
-    while not SESSION_STARTED.exists() and time.monotonic() < deadline and not _stop:
-        time.sleep(0.2)
+    # Baseline is whatever early() already recorded. Input capture starts
+    # now, before rp6-session, and does not wait for session.started.
+    _openrc_state = openrc_states()
     if mountpoint(MOUNT) and boot.is_dir():
         capture(root, boot)
         flush_session(root, boot, "flush final")
-    if qemu_virt():
-        _released = True
-        mark_state("capture-done", "ok\n")
-        console("RP6OS_DIAG_CAPTURE_DONE")
-        while not _stop:
-            time.sleep(1)
-        return 0
+        write_text(root, boot / "rc-status.txt", rc_status_text())
     mark_state("capture-done", "ok\n")
     console("RP6OS_DIAG_CAPTURE_DONE")
+    if qemu_virt():
+        _released = True
+    next_flush = time.monotonic()
     while not _stop:
+        if mountpoint(MOUNT) and boot.is_dir() and inside_log(root, boot):
+            _openrc_state = log_openrc(root, boot, _openrc_state)
+            if time.monotonic() >= next_flush:
+                flush_session(root, boot, "flush live")
+                next_flush = time.monotonic() + 30
         time.sleep(1)
     if mountpoint(MOUNT) and boot.is_dir() and inside_log(root, boot):
         flush_session(root, boot, "shutdown")

@@ -90,6 +90,8 @@ def load_env(path: Path) -> dict[str, str]:
         die("BINPKG_FORMAT must be gpkg")
     if pins["BINPKG_SIGNING"] != "skipped":
         die("BINPKG_SIGNING must stay skipped until a key is pinned")
+    if re.search(r"-march=armv9|\+sve", pins["COMMON_FLAGS"]):
+        die(f"COMMON_FLAGS uses armv9 or sve: {pins['COMMON_FLAGS']}")
     if "armv9" in pins["COMMON_FLAGS"] or "-mcpu" in pins["COMMON_FLAGS"] or "-mtune" in pins["COMMON_FLAGS"]:
         die(f"COMMON_FLAGS is not the conservative baseline: {pins['COMMON_FLAGS']}")
     if pins["COMMON_FLAGS"] != "-O2 -pipe -march=armv8.2-a":

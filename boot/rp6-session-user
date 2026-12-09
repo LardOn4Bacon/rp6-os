@@ -88,5 +88,78 @@ if [ ! -f "$steam_root/.rp6-steam-ready" ]; then
 fi
 
 export PATH="${HOME}/.local/bin:${PATH}"
-run_logged gamescope -e -- steam -gamepadui
-exit $?
+
+# gamescope is the session and is supposed to keep running. A missing
+# GPU makes it exit at once or sit inside Vulkan init. Three tries,
+# each capped at 90s unless a DRM/Vulkan sign of life shows up. After
+# that, stay on tty1 with a text explanation. Do not exit: agetty would
+# return and the message would leave the panel.
+fail=0
+reason="gamescope did not start"
+while [ "$fail" -lt 3 ]; do
+	fail=$((fail + 1))
+	log "RP6OS_SESSION_TRY=$fail"
+	: >/run/rp6/session.log
+	gamescope -e -- steam -gamepadui >>/run/rp6/session.log 2>&1 &
+	pid=$!
+	ready=0
+	tick=0
+	while [ "$tick" -lt 90 ]; do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid"
+			status=$?
+			reason="gamescope exited status=$status"
+			break
+		fi
+		# A banner that includes the word gamescope is not enough: the
+		# process can print that and then block in Vulkan. The Wayland
+		# socket, or a physical-device line, means init got past that.
+		if grep -a -F -q "selecting physical device" /run/rp6/session.log 2>/dev/null; then
+			ready=1
+			break
+		fi
+		if [ -n "${XDG_RUNTIME_DIR:-}" ] && ls "$XDG_RUNTIME_DIR"/wayland-* >/dev/null 2>&1; then
+			ready=1
+			break
+		fi
+		sleep 1
+		tick=$((tick + 1))
+	done
+	if [ "$ready" -eq 1 ]; then
+		log "RP6OS_SESSION_HOLD pid=$pid"
+		wait "$pid"
+		status=$?
+		reason="gamescope exited after start status=$status"
+		log "RP6OS_SESSION_FAIL try=$fail $reason"
+		continue
+	fi
+	if kill -0 "$pid" 2>/dev/null; then
+		reason="gamescope still running after 90s with no display"
+		kill "$pid" 2>/dev/null || true
+		sleep 1
+		kill -9 "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+	fi
+	log "RP6OS_SESSION_FAIL try=$fail $reason"
+done
+
+log "RP6OS_SESSION_FALLBACK $reason"
+sqe=/lib/firmware/qcom/a740_sqe.fw
+adsp=/lib/firmware/qcom/sm8550/retroidpocket/rp6/adsp.mbn
+if [ -f "$sqe" ]; then
+	sqe_state=present
+else
+	sqe_state=missing
+fi
+if [ -f "$adsp" ]; then
+	adsp_state=present
+else
+	adsp_state=missing
+fi
+while true; do
+	printf '\n\nrp6-os: gamescope did not start.\n%s\nGPU firmware qcom/a740_sqe.fw: %s\nADSP firmware adsp.mbn: %s\nLogs: RP6-ESP/rp6os-logs (newest number). Internal storage was not written.\nThis screen is untested on device.\n' \
+		"$reason" "$sqe_state" "$adsp_state" >/dev/console 2>/dev/null || true
+	printf '\n\nrp6-os: gamescope did not start.\n%s\nGPU firmware qcom/a740_sqe.fw: %s\nADSP firmware adsp.mbn: %s\nLogs: RP6-ESP/rp6os-logs (newest number). Internal storage was not written.\nThis screen is untested on device.\n' \
+		"$reason" "$sqe_state" "$adsp_state" >/dev/tty1 2>/dev/null || true
+	sleep 20
+done
