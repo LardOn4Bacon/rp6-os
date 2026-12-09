@@ -34,11 +34,15 @@ The menu remembers Device model and Boot mode. That is the bootloader already on
 
 Untested on device. The card writes a plain-text log on the FAT volume while it is on, so you can read it on Windows. There is no terminal on the handheld.
 
-1. Write the card, boot it with the steps above, and wait 3 minutes. Then do the button test while the log window is open: press every button once, move both sticks fully, pull both triggers, and press both rear paddles. Volume and power are fine to press too.
-2. Note what the screen shows: OpenABL, then black, text, a Steam window, or an error.
+After `Run /sbin/init`, the panel should keep printing OpenRC lines. Those lines were missing on the first card because the command line had no `console=` and the text was going to the UART. A line about ext4 recovery on `mmcblk0p2` is the journal from a hard power-off. It is harmless. You do not need to repair the card for that line.
+
+The image copies signed firmware (ADSP, and the speaker calibration if it is there) from the handheld's own internal storage. That copy is read-only. You do not run a command, and you do not write internal storage. If the copy does not find the files, the log says so.
+
+1. Write the card, boot it with the steps above, and during the first minute press every button once, move both sticks fully, pull both triggers, and press both rear paddles. Volume and power are fine to press too. The button log starts as the system comes up, not after a Steam window.
+2. Note what the screen shows: OpenABL, then text, a Steam window, or a message that gamescope did not start.
 3. Hold power to turn it off, put the card in the PC, zip the `rp6os-logs` folder, and send it.
 
-Windows shows the FAT volume as RP6-ESP. The folder for that boot is `rp6os-logs\<boot-number>-<slot>`. The highest boot number is the latest one. `input.txt` is the button test. The log does not change the boot menu files.
+Windows shows the FAT volume as RP6-ESP. The folder for that boot is `rp6os-logs\<boot-number>-<slot>`. The highest boot number is the latest one. `input.txt` is the button test. `openrc.txt` is the service list. The log does not change the boot menu files.
 
 ## Back to Armada
 

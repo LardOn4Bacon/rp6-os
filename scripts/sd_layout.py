@@ -182,16 +182,62 @@ def mib_to_sectors(mib: int) -> int:
     return mib * 1024 * 1024 // 512
 
 
+# Last console= is /dev/console (kernel admin-guide/serial-console.rst).
+# tty1 is the VT fbcon attaches to the panel. ttyMSM0 stays in the list
+# so the UART still receives kernel messages. fbcon=rotate:1 is 90 degrees
+# clockwise, the same turn as the DT rotation of 270 counter-clockwise.
+FBCON_ROTATE = "fbcon=rotate:1"
+DEVICE_CONSOLE = "console=ttyMSM0,115200 console=tty1"
+
+# Redistributable files the image must contain under /lib/firmware.
+# Names are the ones v7.4-rc6 requests, not guesses.
+REQUIRED_FIRMWARE = (
+    "qcom/a740_sqe.fw",
+    "qcom/gmu_gen70200.bin",
+    "qcom/sm8550/a740_zap.mbn",
+    "qcom/vpu/vpu30_p4.mbn",
+    "qcom/vpu/vpu30_p4_s7.mbn",
+    "ath12k/WCN7850/hw2.0/amss.bin",
+    "ath12k/WCN7850/hw2.0/m3.bin",
+    "ath12k/WCN7850/hw2.0/board-2.bin",
+    "ath12k/WCN7850/hw2.0/Notice.txt",
+    "qca/hmtbtfw20.tlv",
+    "qca/hmtnv20.bin",
+    "regulatory.db",
+    "regulatory.db.p7s",
+)
+# Optional NVM/notice files. Installed when the tarball has them.
+# .fw/.mbn names here must also be in the filename allow-list below.
+OPTIONAL_FIRMWARE = (
+    "qca/hmtnv20.b10f",
+    "qca/hmtnv20.b112",
+    "qca/hmtnv20.b201",
+    "qca/hmtnv20.b202",
+    "qca/NOTICE.txt",
+)
+ALLOWED_FIRMWARE = frozenset(REQUIRED_FIRMWARE + OPTIONAL_FIRMWARE)
+LICENSE_DIR = "usr/share/rp6-os/firmware-licenses"
+REQUIRED_LICENSES = (
+    "WHENCE",
+    "LICENSE.qcom",
+    "LICENSE.QualcommAtheros_ath10k",
+    "wireless-regdb-LICENSE",
+)
+
+
 def slot_cmdline(layout: dict[str, str], slot: str) -> str:
     """Kernel command line OpenABL passes as the BLS options line.
 
     There is no initrd. The kernel mounts the slot's ext4 directly.
-    Device model does not add words to this line.
+    Device model does not add words to this line. console=tty1 is last
+    so /dev/console is the panel VT. The QEMU job appends ttyAMA0 after
+    this string, and that last token is /dev/console in the guest.
     """
     if slot not in {"a", "b"}:
         raise LayoutError(f"slot is {slot}")
     number = 2 if slot == "a" else 3
-    return f"root=PARTUUID={mbr_partuuid(layout, number)} rootfstype=ext4 rootwait rp6os.slot={slot}"
+    base = f"root=PARTUUID={mbr_partuuid(layout, number)} rootfstype=ext4 rootwait rp6os.slot={slot}"
+    return f"{base} {FBCON_ROTATE} {DEVICE_CONSOLE}"
 
 
 def stock_entries(layout: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
@@ -429,7 +475,11 @@ def dtb_ok(blob: bytes) -> bool:
 
 
 def bad_filename(name: str) -> str | None:
-    base = name.rsplit("/", 1)[-1].casefold()
+    rel = name.replace("\\", "/").casefold()
+    for prefix in ("usr/lib/firmware/", "lib/firmware/"):
+        if rel.startswith(prefix) and rel[len(prefix) :] in ALLOWED_FIRMWARE:
+            return None
+    base = rel.rsplit("/", 1)[-1]
     for suffix in BLOB_SUFFIXES:
         if base.endswith(suffix):
             return suffix

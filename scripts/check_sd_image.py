@@ -47,11 +47,14 @@ from sd_layout import (  # noqa: E402
     CONTENT_NEEDLES,
     DTB_REL,
     LAYOUT_PATH,
+    LICENSE_DIR,
     LOADER_CONF,
     MODEL_NAME,
     PAYLOAD_NEEDLES,
     PANEL_COMPATIBLE,
     REPO,
+    REQUIRED_FIRMWARE,
+    REQUIRED_LICENSES,
     LayoutError,
     assert_partition_table,
     bad_filename,
@@ -357,8 +360,12 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
     session_user = (slot / "usr" / "libexec" / "rp6-session-user").read_text(encoding="utf-8")
     if "SDL_GAMECONTROLLERCONFIG_FILE=/usr/share/rp6-os/gamecontrollerdb.txt" not in session_user:
         die(f"{slot_name} session does not export the SDL gamepad map")
-    if "run_logged gamescope -e -- steam -gamepadui" not in session_user:
-        die(f"{slot_name} session does not keep a copy of the gamescope log")
+    if "gamescope -e -- steam -gamepadui" not in session_user:
+        die(f"{slot_name} session does not start Big Picture")
+    if "RP6OS_SESSION_FALLBACK" not in session_user:
+        die(f"{slot_name} session has no fallback screen")
+    if "timeout 20 rc-service elogind" not in (slot / "etc" / "init.d" / "rp6-session").read_text(encoding="utf-8"):
+        die(f"{slot_name} session does not time out elogind")
     diag = slot / "etc" / "init.d" / "rp6-diag"
     if diag.read_bytes() != (REPO / "boot" / "rp6-diag.initd").read_bytes():
         die(f"{slot_name} rp6-diag does not match boot/rp6-diag.initd")
@@ -374,6 +381,33 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
         die(f"{slot_name} rp6-diag helper is not executable")
     if "fastboot" in helper.read_text(encoding="utf-8").casefold():
         die(f"{slot_name} diag helper names fastboot")
+    fw_init = slot / "etc" / "init.d" / "rp6-firmware"
+    if fw_init.read_bytes() != (REPO / "boot" / "rp6-firmware.initd").read_bytes():
+        die(f"{slot_name} rp6-firmware does not match boot/rp6-firmware.initd")
+    if not os.access(fw_init, os.X_OK):
+        die(f"{slot_name} rp6-firmware is not executable")
+    fw_link = slot / "etc" / "runlevels" / "boot" / "rp6-firmware"
+    if not fw_link.is_symlink() or os.readlink(fw_link) != "/etc/init.d/rp6-firmware":
+        die(f"{slot_name} rp6-firmware is not in the boot runlevel")
+    fw_helper = slot / "usr" / "libexec" / "rp6-firmware"
+    if fw_helper.read_bytes() != (REPO / "boot" / "rp6-firmware").read_bytes():
+        die(f"{slot_name} firmware helper does not match boot/rp6-firmware")
+    if "ro,noload" not in fw_helper.read_text(encoding="utf-8"):
+        die(f"{slot_name} firmware helper does not use ro,noload")
+    blacklist = slot / "etc" / "modprobe.d" / "rp6-remoteproc.conf"
+    if not blacklist.is_file() or "blacklist qcom_q6v5_pas" not in blacklist.read_text(encoding="utf-8"):
+        die(f"{slot_name} does not blacklist qcom_q6v5_pas")
+    fw_root = slot / "lib" / "firmware"
+    print(f"RP6_FIRMWARE_{slot_name.upper()}_BEGIN", flush=True)
+    for rel in REQUIRED_FIRMWARE:
+        path = fw_root / rel
+        if not path.is_file():
+            die(f"{slot_name} is missing /lib/firmware/{rel}")
+        print(f"{rel} bytes={path.stat().st_size}", flush=True)
+    print(f"RP6_FIRMWARE_{slot_name.upper()}_END", flush=True)
+    for name in REQUIRED_LICENSES:
+        if not (slot / LICENSE_DIR / name).is_file():
+            die(f"{slot_name} is missing {LICENSE_DIR}/{name}")
     if "sync" not in fstab or "flush" not in fstab:
         die(f"{slot_name} fstab does not mount the ESP with sync,flush")
     pythons = list((slot / "usr" / "bin").glob("python3*"))
@@ -576,8 +610,17 @@ def self_test() -> None:
         die("entry gained a devicetree or initrd")
     if bad_filename("lib/firmware/abl_a.mbn") is None:
         die("filename scan missed an ABL name")
+    if bad_filename("usr/lib/firmware/qcom/a740_sqe.fw") is not None:
+        die("filename scan rejected a740_sqe.fw")
+    if bad_filename("usr/lib/firmware/qcom/sm8550/a740_zap.mbn") is not None:
+        die("filename scan rejected a740_zap.mbn")
+    if bad_filename("usr/lib/firmware/qcom/sm8550/retroidpocket/rp6/adsp.mbn") is None:
+        die("filename scan allowed a device-signed adsp.mbn in the image")
     if bad_filename("usr/bin/openrc") is not None:
         die("filename scan flagged openrc")
+    proc = run([sys.executable, str(REPO / "boot" / "rp6-firmware"), "--self-test"])
+    if proc.returncode != 0:
+        die("rp6-firmware self-test failed")
     if content_hit(b"prefix fastboot suffix") != b"fastboot":
         die("content scan missed fastboot")
     if content_hit(b"TA_CMD_BNXT_FASTBOOT invoke") is not None:
