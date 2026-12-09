@@ -67,17 +67,41 @@ def savedconfig_lines() -> list[str]:
     return lines
 
 
+# linux-firmware 20261124 ships vpu30_p4_s7.mbn and does not yet have the
+# vpu30_p4.mbn symlink that later WHENCE adds. The kernel asks for the
+# short name. The installer adds that symlink after emerge.
+KERNEL_LINKS = {
+    "qcom/vpu/vpu30_p4.mbn": "vpu30_p4_s7.mbn",
+}
+NOT_IN_TARBALL = set(KERNEL_LINKS) | {"regulatory.db", "regulatory.db.p7s"}
+
+
 def filter_members(wanted: list[str], members: set[str]) -> list[str]:
     """Keep wanted paths that the tarball actually contains.
 
-    Required linux-firmware files must all be present. regulatory.db is
+    Required linux-firmware files must all be present, except names this
+    tag does not ship and that we create afterwards. regulatory.db is
     not in this tarball. Optional NVM files are dropped when absent.
     """
-    required = [path for path in wanted if path in REQUIRED_FIRMWARE and path not in {"regulatory.db", "regulatory.db.p7s"}]
+    required = [path for path in wanted if path in REQUIRED_FIRMWARE and path not in NOT_IN_TARBALL]
     missing = [path for path in required if path not in members]
     if missing:
         die("linux-firmware tarball is missing " + ", ".join(missing))
     return [path for path in wanted if path in members]
+
+
+def ensure_kernel_names(fw: Path) -> None:
+    """Add the filenames the running kernel requests when the tag has the blob under another name."""
+    for link_rel, target_name in KERNEL_LINKS.items():
+        link = fw / link_rel
+        target = link.parent / target_name
+        if link.is_file():
+            continue
+        if not target.is_file():
+            die(f"cannot add {link_rel}; {target_name} was not installed")
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target_name)
 
 
 def tar_members(listing: str) -> set[str]:
@@ -243,6 +267,7 @@ def install(root: Path) -> dict[str, str]:
         if still.returncode == 0:
             die(f"{rel} is still mounted in the stage root")
     fw = _firmware_root(root)
+    ensure_kernel_names(fw)
     missing = [rel for rel in REQUIRED_FIRMWARE if not (fw / rel).is_file()]
     if missing:
         die("installed firmware is missing " + ", ".join(missing))
@@ -285,6 +310,9 @@ def self_test() -> None:
         die("optional NVM survived a tarball that lacks it")
     if "qcom/a740_sqe.fw" not in chosen or "regulatory.db" in chosen:
         die(f"filter drifted: {chosen}")
+    without_link = filter_members(lines, members - {"qcom/vpu/vpu30_p4.mbn"})
+    if "qcom/vpu/vpu30_p4.mbn" in without_link or "qcom/vpu/vpu30_p4_s7.mbn" not in without_link:
+        die(f"20261124 vpu names drifted: {without_link}")
     try:
         filter_members(lines, members - {"qcom/a740_sqe.fw"})
     except Fail as exc:
