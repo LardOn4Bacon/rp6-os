@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Copy device-signed firmware off the Pocket 6's own UFS, read-only.
+
+Redistributable firmware is already in the image. This service looks
+for the signed files the devicetree names under
+qcom/sm8550/retroidpocket/rp6/ and copies them onto the SD root.
+
+Hard rule: never write, partition, or mount read-write any internal
+UFS partition. UFS is a SCSI disk whose driver is ufshcd (/dev/sd*).
+The SD card is mmcblk. Mount options come from mount_options() and
+always start with ro. ext4 uses ro,noload so a journal is not replayed.
+
+QEMU virt has no ufshcd disk. The service logs that and exits 0.
+Nothing here has been run on the Pocket 6.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DEADLINE_SECONDS = 90
+MOUNT_TIMEOUT = 15
+MAX_BLOB = 80 * 1024 * 1024
+DEST_ROOT = Path("/lib/firmware/qcom/sm8550/retroidpocket/rp6")
+STATUS = Path("/run/rp6-firmware/status")
+PART_ALLOW = frozenset(
+    {
+        "modem",
+        "modem_a",
+        "modem_b",
+        "vendor",
+        "vendor_a",
+        "vendor_b",
+        "vendor_dlkm",
+        "vendor_dlkm_a",
+        "vendor_dlkm_b",
+        "persist",
+    }
+)
+# DT firmware-name targets. a740_zap.mbn is the redistributable file
+# already installed at qcom/sm8550/a740_zap.mbn and is not replaced.
+COPY_AS = {
+    "adsp.mbn": "adsp.mbn",
+    "adsp_dtb.mbn": "adsp_dtb.mbn",
+    "cdsp.mbn": "cdsp.mbn",
+    "cdsp_dtb.mbn": "cdsp_dtb.mbn",
+    "aw883xx_acf.bin": "aw883xx_acf.bin",
+}
+SPLIT_STEMS = ("adsp", "adsp_dtb", "cdsp", "cdsp_dtb")
+
+
+def mount_options(fstype: str) -> str:
+    """Options for a read-only mount. ext4 does not replay the journal."""
+    table = {
+        "ext2": "ro,noload",
+        "ext3": "ro,noload",
+        "ext4": "ro,noload",
+        "f2fs": "ro,norecovery",
+        "erofs": "ro",
+        "squashfs": "ro",
+        "vfat": "ro",
+        "exfat": "ro",
+    }
+    if fstype not in table:
+        raise RuntimeError(f"refusing fstype {fstype}")
+    opts = table[fstype]
+    if not opts.startswith("ro") or "rw" in opts.split(","):
+        raise RuntimeError(f"refusing mount options {opts}")
+    return opts
+
+
+def driver_is_ufs(driver: str) -> bool:
+    return "ufshcd" in driver.casefold()
+
+
+def part_allowed(name: str) -> bool:
+    return name.casefold() in PART_ALLOW
+
+
+def console(line: str) -> None:
+    try:
+        fd = os.open("/dev/console", os.O_WRONLY | os.O_NOCTTY)
+    except OSError:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+        return
+    try:
+        os.write(fd, (line + "\n").encode("utf-8", "replace"))
+    finally:
+        os.close(fd)
+
+
+def run_timeout(cmd: list[str], seconds: int) -> subprocess.CompletedProcess[str]:
+    print("+ " + " ".join(cmd), flush=True)
+    try:
+        return subprocess.run(
+            cmd,
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=seconds + 5,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", "timeout")
+
+
+def write_status(text: str) -> None:
+    STATUS.parent.mkdir(parents=True, exist_ok=True)
+    STATUS.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    console("RP6OS_FIRMWARE " + text.strip().splitlines()[-1][:180])
+
+
+def qemu_virt() -> bool:
+    path = Path("/sys/firmware/devicetree/base/compatible")
+    try:
+        blob = path.read_bytes()
+    except OSError:
+        return False
+    return b"linux,dummy-virt" in blob.split(b"\0")
+
+
+def block_driver(disk: str) -> str:
+    link = Path("/sys/block") / disk / "device" / "driver"
+    try:
+        return os.path.basename(os.readlink(link))
+    except OSError:
+        return ""
+
+
+def partname(node: str) -> str:
+    uevent = Path("/sys/class/block") / node / "uevent"
+    try:
+        text = uevent.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        if line.startswith("PARTNAME="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def blkid_type(device: str) -> str:
+    proc = run_timeout(["blkid", "-s", "TYPE", "-o", "value", device], 8)
+    return (proc.stdout or "").strip().lower()
+
+
+def ufs_partitions() -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    sys_block = Path("/sys/block")
+    if not sys_block.is_dir():
+        return found
+    for disk in sorted(sys_block.iterdir()):
+        if not disk.name.startswith("sd"):
+            continue
+        if not driver_is_ufs(block_driver(disk.name)):
+            continue
+        for child in sorted(disk.iterdir()):
+            if not child.name.startswith(disk.name):
+                continue
+            label = partname(child.name)
+            if part_allowed(label):
+                found.append((f"/dev/{child.name}", label))
+    return found
+
+
+def mount_ro(device: str, target: Path, fstype: str) -> None:
+    opts = mount_options(fstype)
+    target.mkdir(parents=True, exist_ok=True)
+    proc = run_timeout(
+        ["mount", "-t", fstype, "-o", opts, device, str(target)],
+        MOUNT_TIMEOUT,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "mount failed").strip())
+
+
+_mounted: list[Path] = []
+
+
+def umount(target: Path) -> None:
+    run_timeout(["umount", str(target)], MOUNT_TIMEOUT)
+    if target in _mounted:
+        _mounted.remove(target)
+
+
+def _on_term(_signum: int, _frame: object) -> None:
+    for target in list(_mounted):
+        umount(target)
+    raise SystemExit(0)
+
+
+def copy_file(src: Path, dest: Path) -> str:
+    try:
+        size = src.stat().st_size
+    except OSError as exc:
+        return f"{src.name}: {exc}"
+    if size <= 0 or size > MAX_BLOB:
+        return f"{src.name}: size {size} refused"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dest)
+    return f"{dest.relative_to(Path('/lib/firmware'))} bytes={size}"
+
+
+def harvest(tree: Path, notes: list[str]) -> None:
+    wanted = list(COPY_AS)
+    for stem in SPLIT_STEMS:
+        wanted.append(stem + ".mdt")
+        wanted.append(stem + ".b*")
+    expr: list[str] = []
+    for name in wanted:
+        if expr:
+            expr.append("-o")
+        expr.extend(["-name", name])
+    proc = run_timeout(["find", str(tree), "(", *expr, ")", "-print"], 20)
+    by_name: dict[str, Path] = {}
+    for raw in (proc.stdout or "").splitlines():
+        path = Path(raw.strip())
+        if path.name not in by_name:
+            by_name[path.name] = path
+    for name, dest_name in COPY_AS.items():
+        src = by_name.get(name)
+        if src is None:
+            continue
+        notes.append(copy_file(src, DEST_ROOT / dest_name))
+    for stem in SPLIT_STEMS:
+        header = by_name.get(stem + ".mdt")
+        if header is None:
+            continue
+        notes.append(copy_file(header, DEST_ROOT / header.name))
+        for name, src in sorted(by_name.items()):
+            if name.startswith(stem + ".b"):
+                notes.append(copy_file(src, DEST_ROOT / name))
+
+
+def kick_adsp() -> str:
+    blob = DEST_ROOT / "adsp.mbn"
+    if not blob.is_file():
+        return "adsp.mbn absent, remoteproc not bound"
+    run_timeout(["modprobe", "qcom_q6v5_pas"], 15)
+    driver = Path("/sys/bus/platform/drivers/qcom-q6v5-pas")
+    if not driver.is_dir():
+        return "qcom-q6v5-pas absent after modprobe"
+    notes: list[str] = []
+    devices = Path("/sys/bus/platform/devices")
+    if not devices.is_dir():
+        return "no platform devices"
+    for dev in sorted(devices.iterdir()):
+        compat = ""
+        compat_path = dev / "of_node" / "compatible"
+        try:
+            compat = compat_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            compat = ""
+        if "adsp" not in compat.casefold():
+            continue
+        if (driver / dev.name).exists():
+            notes.append(f"{dev.name} already bound")
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9._:-]+", dev.name):
+            notes.append(f"skip odd name {dev.name!r}")
+            continue
+        proc = run_timeout(
+            ["sh", "-c", f"printf %s {dev.name} > /sys/bus/platform/drivers/qcom-q6v5-pas/bind"],
+            20,
+        )
+        notes.append(f"bind {dev.name} rc={proc.returncode}")
+    return "; ".join(notes) or "no adsp platform device"
+
+
+def copy_from_ufs(deadline: float) -> list[str]:
+    notes: list[str] = []
+    parts = ufs_partitions()
+    if not parts:
+        notes.append("no ufshcd firmware partition")
+        return notes
+    for device, label in parts:
+        if time.monotonic() > deadline:
+            notes.append("deadline before remaining partitions")
+            break
+        fstype = blkid_type(device)
+        if not fstype:
+            notes.append(f"{label} {device}: no fstype")
+            continue
+        try:
+            opts = mount_options(fstype)
+        except RuntimeError as exc:
+            notes.append(f"{label} {device}: {exc}")
+            continue
+        target = Path("/run/rp6-firmware") / label
+        try:
+            mount_ro(device, target, fstype)
+        except RuntimeError as exc:
+            notes.append(f"{label} {device} {opts}: {exc}")
+            continue
+        _mounted.append(target)
+        try:
+            harvest(target, notes)
+        finally:
+            umount(target)
+        notes.append(f"umount {label}")
+    return notes
+
+
+def main_copy() -> int:
+    import signal
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    lines = ["untested on device", "mounts are read-only"]
+    if qemu_virt():
+        lines.append("qemu virt: no internal UFS")
+        write_status("\n".join(lines))
+        return 0
+    lines.extend(copy_from_ufs(deadline))
+    if time.monotonic() <= deadline:
+        lines.append(kick_adsp())
+    else:
+        lines.append("deadline before remoteproc bind")
+    write_status("\n".join(lines))
+    return 0
+
+
+def self_test() -> None:
+    if mount_options("ext4") != "ro,noload":
+        raise SystemExit("ext4 mount is not ro,noload")
+    if mount_options("vfat") != "ro":
+        raise SystemExit("vfat mount is not ro")
+    if mount_options("erofs") != "ro":
+        raise SystemExit("erofs mount is not ro")
+    for fstype in ("ext2", "ext3", "ext4", "f2fs", "erofs", "squashfs", "vfat", "exfat"):
+        opts = mount_options(fstype)
+        if not opts.startswith("ro") or "rw" in opts.split(","):
+            raise SystemExit(f"{fstype} options are {opts}")
+    try:
+        mount_options("btrfs")
+    except RuntimeError:
+        pass
+    else:
+        raise SystemExit("unknown fstype was accepted")
+    if not driver_is_ufs("ufshcd") or driver_is_ufs("virtio_blk") or driver_is_ufs("sdhci"):
+        raise SystemExit("ufs driver match drifted")
+    if not part_allowed("modem_a") or part_allowed("userdata") or part_allowed("super"):
+        raise SystemExit("partition allow-list drifted")
+    source = Path(__file__).read_text(encoding="utf-8").split("def self_test", 1)[0]
+    for banned in ("mkfs.", "sfdisk", "parted", "wipefs", "dd of="):
+        if banned in source:
+            raise SystemExit(f"script contains {banned}")
+    if '"-o", opts' not in source and "'-o', opts" not in source:
+        raise SystemExit("mount does not pass mount_options()")
+    if '["mount"' in source and '"defaults"' in source:
+        raise SystemExit("mount uses defaults")
+    print("self-test ok", flush=True)
+
+
+def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        self_test()
+        return 0
+    if len(sys.argv) != 1:
+        print("usage: rp6-firmware [--self-test]", file=sys.stderr)
+        return 1
+    return main_copy()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

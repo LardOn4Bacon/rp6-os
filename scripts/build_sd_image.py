@@ -466,6 +466,9 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
     (root / "var" / "lib" / "rp6" / "data").mkdir(parents=True, exist_ok=True)
 
     xattrs = ""
+    from install_firmware import install as install_firmware
+
+    firmware_info = install_firmware(root)
     cleanup_build_debris(root)
     portage_omitted = omit_portage_tree(root)
     print(f"omitted portage tree bytes={portage_omitted}", flush=True)
@@ -702,6 +705,10 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         ("qemu_console", "ttyAMA0-not-in-bls"),
         ("ready_service", "rp6-ready"),
         ("diag_service", "rp6-diag"),
+        ("firmware_service", "rp6-firmware"),
+        ("linux_firmware", firmware_info["linux_firmware"]),
+        ("wireless_regdb", firmware_info["wireless_regdb"]),
+        ("firmware_savedconfig", firmware_info["savedconfig"]),
         ("gamepad_map", GAMEPAD_MAP_REL),
         ("gamepad_udev_rule", "none"),
         ("qemu", "qemu-boot-job"),
@@ -753,8 +760,16 @@ def self_test() -> None:
     text_b = render_entry(entry_b)
     if parse_entry(entry_a["filename"], text_a)["linux"] != "/slot-a/Image":
         die("slot A entry did not round-trip")
-    if "devicetree" in text_a or "initrd" in text_a or "console=" in text_a:
-        die("slot A entry carries a devicetree, initrd, or console")
+    if "devicetree" in text_a or "initrd" in text_a:
+        die("slot A entry carries a devicetree or initrd")
+    if "console=ttyAMA0" in text_a or "console=ttyAMA0" in text_b:
+        die("device entries contain the QEMU console")
+    if not text_a.endswith("console=tty1\n") and "console=tty1\n" not in text_a:
+        die("slot A does not end its consoles on tty1")
+    if "fbcon=rotate:1" not in text_a or "console=ttyMSM0,115200 console=tty1" not in text_a:
+        die("slot A is missing fbcon rotation or the panel console")
+    if "fbcon=rotate:1" not in text_b or "console=tty1" not in text_b:
+        die("slot B is missing the panel console")
     if mbr_partuuid(layout, 2) not in text_a or mbr_partuuid(layout, 3) not in text_b:
         die("entries lost their root PARTUUID")
     esp_sectors = mib_to_sectors(int(layout["ESP_MIB"]))
@@ -908,6 +923,12 @@ def self_test() -> None:
     proc = subprocess.run([sys.executable, str(REPO / "boot" / "rp6-diag"), "--self-test"], check=False)
     if proc.returncode != 0:
         die("rp6-diag self-test failed")
+    proc = subprocess.run([sys.executable, str(REPO / "boot" / "rp6-firmware"), "--self-test"], check=False)
+    if proc.returncode != 0:
+        die("rp6-firmware self-test failed")
+    proc = subprocess.run([sys.executable, str(REPO / "scripts" / "install_firmware.py"), "--self-test"], check=False)
+    if proc.returncode != 0:
+        die("install_firmware self-test failed")
     print("self-test ok", flush=True)
 
 

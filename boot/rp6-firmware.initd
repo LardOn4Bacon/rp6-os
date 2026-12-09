@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+# Copy signed ADSP/CDSP/speaker blobs from internal UFS before remoteproc
+# probes. The helper only mounts ufshcd disks, and only with ro,noload
+# where the filesystem has a journal. It always returns success so a
+# missing partition cannot stall the boot runlevel. timeout is a second
+# cap around the helper's own deadline.
+#
+# Nothing here has been run on the Pocket 6.
+
+description="Copy Pocket 6 signed firmware from read-only UFS mounts"
+
+depend() {
+	after localmount
+	before rp6-diag rp6-session
+}
+
+start() {
+	if [ ! -x /usr/libexec/rp6-firmware ]; then
+		printf 'RP6OS_FIRMWARE missing\n' >/dev/console
+		return 0
+	fi
+	timeout 100 /usr/libexec/rp6-firmware || printf 'RP6OS_FIRMWARE helper-failed\n' >/dev/console
+	return 0
+}

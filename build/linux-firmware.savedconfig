@@ -1,0 +1,21 @@
+# Trimmed savedconfig for sys-kernel/linux-firmware on the Pocket 6.
+# The image build keeps only the lines whose files are in the tarball.
+# A missing required line fails the build. Do not add device-signed
+# blobs (adsp.mbn, cdsp.mbn, aw883xx_acf.bin). Those are copied on the
+# device from a read-only mount, and they are not in linux-firmware.
+qcom/a740_sqe.fw
+qcom/gmu_gen70200.bin
+qcom/sm8550/a740_zap.mbn
+qcom/vpu/vpu30_p4.mbn
+qcom/vpu/vpu30_p4_s7.mbn
+ath12k/WCN7850/hw2.0/amss.bin
+ath12k/WCN7850/hw2.0/m3.bin
+ath12k/WCN7850/hw2.0/board-2.bin
+ath12k/WCN7850/hw2.0/Notice.txt
+qca/hmtbtfw20.tlv
+qca/hmtnv20.bin
+qca/hmtnv20.b10f
+qca/hmtnv20.b112
+qca/hmtnv20.b201
+qca/hmtnv20.b202
+qca/NOTICE.txt

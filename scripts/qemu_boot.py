@@ -484,6 +484,10 @@ DIAG_FILES = (
     "network.txt",
     "input.txt",
     "session-gamescope.txt",
+    "openrc.txt",
+    "rc-status.txt",
+    "firmware-list.txt",
+    "firmware-copy.txt",
 )
 INJECTED_NAMES = (
     "KEY_VOLUMEUP press",
@@ -599,6 +603,14 @@ def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str
         cmdline = (boot / "cmdline.txt").read_text(encoding="utf-8", errors="replace")
         if f"slot={slot}" not in bls or f"rp6os.slot={slot}" not in cmdline:
             die(f"slot {slot} early log lost the slot\n{bls}\n{cmdline}")
+        if "console=tty1" not in cmdline or "fbcon=rotate:1" not in cmdline:
+            die(f"slot {slot} command line lost the panel console\n{cmdline}")
+        openrc_log = (boot / "openrc.txt").read_text(encoding="utf-8", errors="replace")
+        if "service=" not in openrc_log:
+            die(f"slot {slot} openrc log has no service line\n{openrc_log[:500]}")
+        rc_status = (boot / "rc-status.txt").read_text(encoding="utf-8", errors="replace")
+        if "rc-status" not in rc_status and "Dynamic Runlevel" not in rc_status and "timeout" not in rc_status:
+            die(f"slot {slot} rc-status log is empty of status\n{rc_status[:500]}")
         battery = (boot / "battery.txt").read_text(encoding="utf-8", errors="replace")
         if not battery.startswith("boot ") or "flush " not in battery:
             die(f"slot {slot} battery log is incomplete\n{battery}")
