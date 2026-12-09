@@ -192,19 +192,22 @@ def _copy_licenses(root: Path) -> None:
     if len(fw_work) != 1 or not fw_work[0].is_dir():
         die(f"linux-firmware workdir missing: {fw_work}")
     work = fw_work[0]
-    for name in (
-        "WHENCE",
-        "LICENSE.qcom",
-        "LICENSE.QualcommAtheros_ath10k",
-        "NOTICE.qcom",
-        "qcom/NOTICE.txt",
-        "qca/NOTICE.txt",
-        "NOTICE.qca",
-    ):
-        src = work / name
-        if src.is_file():
-            target = dest / name.replace("/", "_")
-            shutil.copyfile(src, target)
+    # 20261124 moved the Qualcomm texts into LICENSES/. Older trees kept
+    # them at the repository root. Copy whichever path exists.
+    copies = {
+        "WHENCE": ("WHENCE",),
+        "LICENSE.qcom": ("LICENSE.qcom", "LICENSES/LICENSE.qcom"),
+        "LICENSE.QualcommAtheros_ath10k": (
+            "LICENSE.QualcommAtheros_ath10k",
+            "LICENSES/LICENSE.QualcommAtheros_ath10k",
+        ),
+        "NOTICE.qcom": ("NOTICE.qcom", "LICENSES/NOTICE.qcom", "qcom/NOTICE.txt"),
+        "NOTICE.qca": ("NOTICE.qca", "LICENSES/NOTICE.qca", "qca/NOTICE.txt"),
+    }
+    for dest_name, candidates in copies.items():
+        src = next((work / rel for rel in candidates if (work / rel).is_file()), None)
+        if src is not None:
+            shutil.copyfile(src, dest / dest_name)
     reg = sorted((root / "var" / "tmp" / "portage" / "net-wireless").glob("wireless-regdb-*/work/*/LICENSE"))
     if len(reg) != 1:
         die(f"wireless-regdb LICENSE missing: {reg}")

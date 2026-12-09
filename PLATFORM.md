@@ -264,7 +264,7 @@ The image is MBR: a bootable FAT partition, root slot A, root slot B, and a data
 
 No blob is committed. `scripts/check_repo.py` rejects firmware-like suffixes and a `firmware/` tree. linux-firmware's redistribution terms are not permission to check the files into this git repo.
 
-The image build emerges `=sys-kernel/linux-firmware-20261124` from the pinned portage snapshot with USE=savedconfig, and `=net-wireless/wireless-regdb-20260530` [101][102]. The savedconfig list is [build/linux-firmware.savedconfig](build/linux-firmware.savedconfig). License files are copied to `/usr/share/rp6-os/firmware-licenses/` (`WHENCE`, `LICENSE.qcom`, `LICENSE.QualcommAtheros_ath10k`, and the wireless-regdb `LICENSE`). Signed device blobs are not in that list and are not emerged.
+The image build emerges `=sys-kernel/linux-firmware-20261124` from the pinned portage snapshot with USE=savedconfig, and `=net-wireless/wireless-regdb-20260530` [101][102]. The savedconfig list is [build/linux-firmware.savedconfig](build/linux-firmware.savedconfig). License files are copied to `/usr/share/rp6-os/firmware-licenses/` (`WHENCE`, `LICENSE.qcom`, `LICENSE.QualcommAtheros_ath10k`, and the wireless-regdb `LICENSE`). Tag 20261124 keeps the Qualcomm texts under `LICENSES/`. Signed device blobs are not in that list and are not emerged.
 
 | Blob | Where it is named | Legal source | Commit? |
 | --- | --- | --- | --- |
