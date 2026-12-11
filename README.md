@@ -1,6 +1,6 @@
 # rp6-os
 
-A lean Gentoo aarch64 system for Jhmaal Jackson's Retroid Pocket 6 (1080p, two rear buttons). The device does not compile. Images are cross-built in CI and published to a binhost. The first bootable image is an SD card. Internal storage stays untouched until phase 3, and only after an explicit approval.
+A lean Gentoo aarch64 system for the device owner's Retroid Pocket 6 (1080p, two rear buttons). The device does not compile. Images are cross-built in CI and published to a binhost. The first bootable image is an SD card. Internal storage stays untouched until phase 3, and only after an explicit approval.
 
 Steam and PC games are the product. The machine boots into a Gamescope session running Steam Big Picture (`gamescope -e -- steam -gamepadui`) as user `gamer` on tty1. If the client has not been downloaded, that login runs the Valve bootstrap instead. RetroArch is a Steam shortcut. ES-DE is not part of this system. Box64 is not installed.
 
