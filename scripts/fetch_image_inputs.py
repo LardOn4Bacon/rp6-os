@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Download the stage-root and kernel artifacts the SD image is built from.
+"""Download the stage-root, kernel, and binhost artifacts the SD image uses.
 
 The image is built from the kernel and stage-root runs for this same
-commit. Those workflows start with this one, and their artifacts are
-not visible until they finish, so this polls `gh` until both successful
-runs exist. A missing or failed same-commit run is a hard error. This
-does not take an older successful run from main in that case.
+commit, plus the device binhost that supplies gamescope. Those workflows
+start with this one, and their artifacts are not visible until they
+finish, so this polls `gh` until the required runs exist. A missing or
+failed same-commit kernel or stage-root run is a hard error. This does
+not take an older successful run from main in that case. An unchanged
+binhost reuses the newest successful run, including when a pull request
+has started a redundant rebuild of the same packages.
 
 The wait is 90 minutes. Kernel builds here finish in about 25 minutes;
 the sd-image job's own timeout leaves room to assemble the image after
@@ -17,14 +20,18 @@ Kernel inputs are `kernel/`, `scripts/build_kernel.py`,
 `.github/workflows/kernel.yml`, and `build/kernel.env`. Stage-root
 inputs are `scripts/build_stage_root.py`,
 `.github/workflows/stage-root.yml`, `build/pins.env`, and
-`keys/gentoo-release.asc`. When the diff touches none of those and no
+`keys/gentoo-release.asc`. Binhost inputs are `build/binhost.env`,
+`build/pins.env`, `overlay/`, `scripts/binhost.py`,
+`.github/workflows/binhost.yml`, and `keys/gentoo-release.asc`.
+When the diff touches none of those and no
 run for this commit shows up, the newest successful run on main (or the
 newest success, if main has none) is reused. The log, the job summary,
 and inputs.env all name that mode and the run id and SHA. An unknown
 diff is treated as a change, so the same-commit run is required.
 
 `select_run` is that reuse helper. `scripts/session_qemu.py` uses it
-too. The SD image path does not.
+too. The SD image uses it for an unchanged binhost, and only after the
+same-commit kernel and stage-root runs have been resolved.
 
 Writes $WORK_DIR/inputs.env with the artifact paths, the input run ids
 and SHAs, and the selection mode. Appends the same record to
@@ -76,6 +83,17 @@ STAGE_INPUTS = (
     "build/pins.env",
     "keys/gentoo-release.asc",
 )
+# Package bytes. scripts/install_device_packages.py only consumes the
+# artifact, so a change there does not force a binhost rebuild.
+BINHOST_INPUTS = (
+    "build/binhost.env",
+    "build/pins.env",
+    "overlay/",
+    "scripts/binhost.py",
+    ".github/workflows/binhost.yml",
+    "keys/gentoo-release.asc",
+)
+BINHOST_ARTIFACT = "binhost-arm64-openrc"
 
 
 class Fail(Exception):
@@ -330,17 +348,24 @@ def decide(
     elapsed: float,
     timeout: float = WAIT_SECONDS,
     grace: float = REUSE_GRACE_SECONDS,
+    strict: bool = True,
 ) -> tuple[str, dict | None, str]:
     """Choose a run, or ask the caller to poll again.
 
     Returns `("use", run, "same-sha")`, `("wait", None, reason)`, or
     `("reuse", None, "reuse-unchanged")`. A failed same-commit run and a
-    timeout raise Fail. Neither path returns an older commit.
+    timeout raise Fail when `strict` is set. Neither path returns an
+    older commit in that case. `strict` is off for an unchanged binhost:
+    a pull request still starts binhost.yml, and waiting out that rebuild
+    would burn the image job's budget on packages this commit did not change.
+    A same-sha success is still preferred when it has already finished.
     """
     same = _same(runs, sha)
     success = [run for run in same if run.get("conclusion") == "success" and run_done(run)]
     if success:
         return "use", success[0], "same-sha"
+    if not strict and not changed and elapsed >= grace:
+        return "reuse", None, "reuse-unchanged"
     pending = [run for run in same if not run_done(run)]
     failed = [
         run
@@ -397,7 +422,9 @@ def reuse_unchanged(workflow: str, sha: str) -> dict:
     return run
 
 
-def poll_once(workflow: str, sha: str, changed: bool, elapsed: float) -> tuple[dict | None, str]:
+def poll_once(
+    workflow: str, sha: str, changed: bool, elapsed: float, strict: bool = True
+) -> tuple[dict | None, str]:
     timeout = wait_seconds()
     try:
         runs = list_runs(workflow, commit=sha)
@@ -410,7 +437,14 @@ def poll_once(workflow: str, sha: str, changed: bool, elapsed: float) -> tuple[d
             )
         return None, "list-failed"
     action, chosen, reason = decide(
-        workflow, runs, sha, changed, elapsed, timeout=timeout, grace=grace_seconds()
+        workflow,
+        runs,
+        sha,
+        changed,
+        elapsed,
+        timeout=timeout,
+        grace=grace_seconds(),
+        strict=strict,
     )
     if action == "wait":
         if runs:
@@ -440,28 +474,42 @@ def poll_once(workflow: str, sha: str, changed: bool, elapsed: float) -> tuple[d
 
 
 def wait_for_inputs(
-    sha: str, stage_changed: bool, kernel_changed: bool
-) -> tuple[dict, str, dict, str]:
-    """Poll stage-root and kernel together so a failure in either shows up."""
+    sha: str, stage_changed: bool, kernel_changed: bool, binhost_changed: bool
+) -> tuple[dict, str, dict, str, dict, str]:
+    """Poll stage-root, kernel, and binhost together."""
     started = time.monotonic()
-    stage_run: dict | None = None
-    kernel_run: dict | None = None
-    stage_why = ""
-    kernel_why = ""
-    while stage_run is None or kernel_run is None:
+    # strict is off only for an unchanged binhost. Kernel and stage keep
+    # waiting for a same-sha run that this commit's workflow started.
+    jobs = {
+        "stage-root.yml": (stage_changed, True),
+        "kernel.yml": (kernel_changed, True),
+        "binhost.yml": (binhost_changed, binhost_changed),
+    }
+    chosen: dict[str, dict] = {}
+    why: dict[str, str] = {}
+    while len(chosen) < len(jobs):
         elapsed = time.monotonic() - started
-        if stage_run is None:
-            stage_run, stage_why = poll_once("stage-root.yml", sha, stage_changed, elapsed)
-            if stage_run is not None and stage_changed and stage_why != "same-sha":
-                die(f"stage-root.yml inputs changed but selection was {stage_why}")
-        if kernel_run is None:
-            kernel_run, kernel_why = poll_once("kernel.yml", sha, kernel_changed, elapsed)
-            if kernel_run is not None and kernel_changed and kernel_why != "same-sha":
-                die(f"kernel.yml inputs changed but selection was {kernel_why}")
-        if stage_run is not None and kernel_run is not None:
-            return stage_run, stage_why, kernel_run, kernel_why
+        for workflow, (changed, strict) in jobs.items():
+            if workflow in chosen:
+                continue
+            run, reason = poll_once(workflow, sha, changed, elapsed, strict=strict)
+            if run is None:
+                continue
+            if changed and reason != "same-sha":
+                die(f"{workflow} inputs changed but selection was {reason}")
+            chosen[workflow] = run
+            why[workflow] = reason
+        if len(chosen) == len(jobs):
+            return (
+                chosen["stage-root.yml"],
+                why["stage-root.yml"],
+                chosen["kernel.yml"],
+                why["kernel.yml"],
+                chosen["binhost.yml"],
+                why["binhost.yml"],
+            )
         time.sleep(poll_seconds())
-    die("stopped waiting without both inputs")
+    die("stopped waiting without the image inputs")
 
 
 def provenance_lines(
@@ -470,6 +518,8 @@ def provenance_lines(
     stage_why: str,
     kernel: dict,
     kernel_why: str,
+    binhost: dict,
+    binhost_why: str,
 ) -> list[tuple[str, str]]:
     repo = repo_name()
     return [
@@ -482,6 +532,10 @@ def provenance_lines(
         ("kernel_sha", str(kernel.get("headSha", ""))),
         ("kernel_select", kernel_why),
         ("kernel_run", run_url(repo, kernel)),
+        ("binhost_run_id", str(binhost["databaseId"])),
+        ("binhost_sha", str(binhost.get("headSha", ""))),
+        ("binhost_select", binhost_why),
+        ("binhost_run", run_url(repo, binhost)),
     ]
 
 
@@ -489,7 +543,7 @@ def format_summary(lines: list[tuple[str, str]]) -> str:
     by_key = dict(lines)
     rows = []
     notes = []
-    for label, prefix in (("stage-root", "stage"), ("kernel", "kernel")):
+    for label, prefix in (("stage-root", "stage"), ("kernel", "kernel"), ("binhost", "binhost")):
         select = by_key[f"{prefix}_select"]
         run_id = by_key[f"{prefix}_run_id"]
         url = by_key[f"{prefix}_run"]
@@ -517,10 +571,12 @@ def format_summary(lines: list[tuple[str, str]]) -> str:
     )
 
 
-def inputs_env_text(provenance: list[tuple[str, str]], rootfs: str, kernel_dir: str) -> str:
+def inputs_env_text(
+    provenance: list[tuple[str, str]], rootfs: str, kernel_dir: str, binhost_dir: str
+) -> str:
     """Uppercase keys. build_sd_image.load_inputs matches INPUT_SHA, not input_sha."""
     rows = [(key.upper(), value) for key, value in provenance]
-    rows.extend([("ROOTFS", rootfs), ("KERNEL_DIR", kernel_dir)])
+    rows.extend([("ROOTFS", rootfs), ("KERNEL_DIR", kernel_dir), ("BINHOST_DIR", binhost_dir)])
     return "".join(f"{key}={value}\n" for key, value in rows)
 
 
@@ -541,26 +597,36 @@ def fetch(work: Path) -> None:
     files = changed_files(sha)
     stage_changed = files_touch(files, STAGE_INPUTS)
     kernel_changed = files_touch(files, KERNEL_INPUTS)
+    binhost_changed = files_touch(files, BINHOST_INPUTS)
     print(
         f"stage_inputs_changed={str(stage_changed).lower()} "
-        f"kernel_inputs_changed={str(kernel_changed).lower()}",
+        f"kernel_inputs_changed={str(kernel_changed).lower()} "
+        f"binhost_inputs_changed={str(binhost_changed).lower()}",
         flush=True,
     )
-    stage_run, stage_why, kernel_run, kernel_why = wait_for_inputs(sha, stage_changed, kernel_changed)
+    stage_run, stage_why, kernel_run, kernel_why, binhost_run, binhost_why = wait_for_inputs(
+        sha, stage_changed, kernel_changed, binhost_changed
+    )
     stage_dir = work / "in" / STAGE_ARTIFACT
     kernel_dir = work / "in" / KERNEL_ARTIFACT
+    binhost_dir = work / "in" / BINHOST_ARTIFACT
     download(int(stage_run["databaseId"]), STAGE_ARTIFACT, stage_dir)
     download(int(kernel_run["databaseId"]), KERNEL_ARTIFACT, kernel_dir)
+    download(int(binhost_run["databaseId"]), BINHOST_ARTIFACT, binhost_dir)
     rootfs = stage_dir / ROOTFS_NAME
     if not rootfs.is_file():
         die(f"stage artifact has no {ROOTFS_NAME}")
     for name in ("Image", DTB_FILE, MODULES_TAR):
         if not (kernel_dir / name).is_file():
             die(f"kernel artifact has no {name}")
-    lines = provenance_lines(sha, stage_run, stage_why, kernel_run, kernel_why)
-    text = inputs_env_text(lines, str(rootfs), str(kernel_dir))
+    if not (binhost_dir / "Packages").is_file():
+        die("binhost artifact has no Packages index")
+    lines = provenance_lines(
+        sha, stage_run, stage_why, kernel_run, kernel_why, binhost_run, binhost_why
+    )
+    text = inputs_env_text(lines, str(rootfs), str(kernel_dir), str(binhost_dir))
     (work / "inputs.env").write_text(text, encoding="utf-8")
-    summary = format_summary(provenance_lines(sha, stage_run, stage_why, kernel_run, kernel_why))
+    summary = format_summary(lines)
     write_job_summary(summary)
     print(summary, end="", flush=True)
     print(text, end="", flush=True)
@@ -680,15 +746,26 @@ def self_test() -> None:
         die("stage signing key was treated as unchanged")
     if files_touch(["overlay/profiles/repo_name"], STAGE_INPUTS):
         die("overlay was treated as a stage-root input")
+    if not files_touch(["overlay/gui-wm/gamescope/gamescope-3.17.1.ebuild"], BINHOST_INPUTS):
+        die("gamescope ebuild was treated as outside the binhost")
+    if files_touch(["scripts/install_device_packages.py", "boot/rp6-firmware"], BINHOST_INPUTS):
+        die("image install files were treated as binhost inputs")
+    if not files_touch(["build/binhost.env"], BINHOST_INPUTS):
+        die("binhost env was treated as unchanged")
 
-    lines = provenance_lines("new", fresh, "same-sha", _run(26, "new", "success"), "same-sha")
+    binhost_run = _run(27, "oldbin", "success")
+    lines = provenance_lines(
+        "new", fresh, "same-sha", _run(26, "new", "success"), "same-sha", binhost_run, "reuse-unchanged"
+    )
     summary = format_summary(lines)
     if "25" not in summary or "26" not in summary or "same-sha" not in summary or "input_sha=new" not in summary:
         die(f"summary dropped a run id or sha\n{summary}")
-    reused = format_summary(provenance_lines("new", old, "reuse-unchanged", fresh, "same-sha"))
+    reused = format_summary(
+        provenance_lines("new", old, "reuse-unchanged", fresh, "same-sha", binhost_run, "reuse-unchanged")
+    )
     if "reuse-unchanged" not in reused or "explicit reuse" not in reused or "sha old" not in reused:
         die(f"reuse summary was not explicit\n{reused}")
-    env_text = inputs_env_text(lines, "/tmp/r", "/tmp/k")
+    env_text = inputs_env_text(lines, "/tmp/r", "/tmp/k", "/tmp/b")
     found: dict[str, str] = {}
     for raw in env_text.splitlines():
         key, value = raw.split("=", 1)
@@ -699,8 +776,37 @@ def self_test() -> None:
     if missing:
         die(f"inputs.env keys do not match the image manifest reader: {missing}")
     check_provenance(found)
-    if found["ROOTFS"] != "/tmp/r" or found["KERNEL_DIR"] != "/tmp/k" or found["INPUT_SHA"] != "new":
+    if (
+        found["ROOTFS"] != "/tmp/r"
+        or found["KERNEL_DIR"] != "/tmp/k"
+        or found["BINHOST_DIR"] != "/tmp/b"
+        or found["INPUT_SHA"] != "new"
+    ):
         die(f"inputs.env dropped a path or the target sha\n{env_text}")
+    action, chosen, reason = decide(
+        "binhost.yml",
+        [old, _run(25, "new", "", status="queued")],
+        "new",
+        False,
+        50,
+        timeout=100,
+        grace=10,
+        strict=False,
+    )
+    if action != "reuse" or reason != "reuse-unchanged":
+        die(f"unchanged binhost waited on an in-progress rebuild: {action} {reason}")
+    action, chosen, reason = decide(
+        "binhost.yml",
+        [old, fresh],
+        "new",
+        False,
+        50,
+        timeout=100,
+        grace=10,
+        strict=False,
+    )
+    if action != "use" or chosen is None or chosen["databaseId"] != 25:
+        die(f"finished same-sha binhost was not preferred: {action} {chosen}")
     print("self-test ok", flush=True)
 
 

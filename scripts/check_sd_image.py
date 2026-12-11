@@ -329,6 +329,24 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
     if not session_link.is_symlink() or os.readlink(session_link) != "/etc/init.d/rp6-session":
         die(f"{slot_name} rp6-session is not in the default runlevel")
     user_script = (slot / "usr" / "libexec" / "rp6-session-user").read_text(encoding="utf-8")
+    gamescope = require_elf(slot, "usr/bin/gamescope")
+    if not os.access(gamescope, os.X_OK):
+        die(f"{slot_name} /usr/bin/gamescope is not executable")
+    icd_dir = slot / "usr" / "share" / "vulkan" / "icd.d"
+    turnip = list(icd_dir.glob("*turnip*")) + list(icd_dir.glob("*freedreno*"))
+    if not turnip:
+        die(f"{slot_name} has no Turnip or freedreno Vulkan ICD")
+    lavapipe = list(icd_dir.glob("lvp_icd*"))
+    if lavapipe:
+        die(f"{slot_name} contains the QEMU lavapipe ICD: {lavapipe}")
+    elogind_bins = (
+        slot / "usr" / "libexec" / "elogind",
+        slot / "usr" / "lib" / "elogind" / "elogind",
+    )
+    if not any(path.is_file() for path in elogind_bins):
+        die(f"{slot_name} is missing the elogind daemon")
+    if not (slot / "etc" / "init.d" / "elogind").is_file():
+        die(f"{slot_name} has no elogind OpenRC service")
     if "gamescope -e -- steam -gamepadui" not in user_script:
         die(f"{slot_name} session is missing the Big Picture command")
     if "--backend headless" not in user_script:
@@ -535,6 +553,10 @@ def check_image(image: Path, layout: dict[str, str]) -> None:
         openrc_b = check_root(slot_b, layout, mbr_partuuid(layout, 3), "b")
         if openrc_a != openrc_b:
             die("slot copies of usr/bin/openrc differ")
+        gamescope_a = (slot_a / "usr" / "bin" / "gamescope").read_bytes()
+        gamescope_b = (slot_b / "usr" / "bin" / "gamescope").read_bytes()
+        if gamescope_a != gamescope_b:
+            die("slot copies of usr/bin/gamescope differ")
         release_a = [path.name for path in (slot_a / "usr/lib/modules").iterdir() if path.name.endswith("-rp6os")]
         release_b = [path.name for path in (slot_b / "usr/lib/modules").iterdir() if path.name.endswith("-rp6os")]
         if release_a != release_b or len(release_a) != 1:

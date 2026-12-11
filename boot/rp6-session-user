@@ -60,8 +60,11 @@ if [ "$qemu" -eq 1 ]; then
 		fi
 	done
 	if [ -z "$icd" ]; then
-		log "RP6OS_SESSION_FAIL reason=no-lavapipe-icd"
-		exit 1
+		# The device image ships Turnip, not lavapipe. QEMU virt of that
+		# image still has to reach rp6-ready. The session proof installs
+		# lavapipe before this branch and requires RP6OS_SESSION_LAUNCH.
+		log "RP6OS_SESSION_DEFERRED reason=no-lavapipe-icd"
+		exit 0
 	fi
 	export VK_DRIVER_FILES="$icd"
 	# su does not always get elogind's runtime directory. gamescope's

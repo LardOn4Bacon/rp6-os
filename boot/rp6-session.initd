@@ -20,8 +20,11 @@
 # without running the login, and rp6-ready would power off. The virt
 # path starts the same user script with su and waits for it.
 #
-# If /usr/bin/gamescope is absent, this returns immediately so the stage
-# image's qemu-boot still reaches RP6OS_READY.
+# The SD image installs /usr/bin/gamescope. If it is absent, this returns
+# immediately so a root without the package still reaches RP6OS_READY.
+# QEMU virt of the device image has Turnip and no lavapipe ICD, so the
+# user script logs RP6OS_SESSION_DEFERRED and returns. The session proof
+# installs lavapipe and takes the headless path.
 
 description="Autologin gamer on tty1 into gamescope"
 
