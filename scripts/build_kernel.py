@@ -74,6 +74,23 @@ CONTRACT = {
     "CONFIG_DRM": "m",
     "CONFIG_DRM_MSM": "m",
     "CONFIG_DRM_PANEL_VISIONOX_VTDR6130": "m",
+    "CONFIG_FRAMEBUFFER_CONSOLE": "y",
+    "CONFIG_FRAMEBUFFER_CONSOLE_ROTATION": "y",
+    "CONFIG_THERMAL": "y",
+    "CONFIG_THERMAL_OF": "y",
+    "CONFIG_THERMAL_HWMON": "y",
+    "CONFIG_HWMON": "y",
+    "CONFIG_QCOM_TSENS": "y",
+    "CONFIG_QCOM_SPMI_TEMP_ALARM": "m",
+    "CONFIG_PWM": "y",
+    "CONFIG_LEDS_QCOM_LPG": "m",
+    "CONFIG_SENSORS_PWM_FAN": "m",
+    "CONFIG_EROFS_FS": "y",
+    "CONFIG_EROFS_FS_ZIP": "y",
+    "CONFIG_SQUASHFS": "y",
+    "CONFIG_SQUASHFS_ZLIB": "y",
+    "CONFIG_SQUASHFS_LZ4": "y",
+    "CONFIG_SQUASHFS_XZ": "y",
     "CONFIG_INPUT_EVDEV": "y",
     "CONFIG_INPUT_UINPUT": "y",
     "CONFIG_INPUT_JOYSTICK": "y",
@@ -685,6 +702,14 @@ def self_test() -> None:
         die("fragment does not build the gamepad driver in")
     if "CONFIG_INPUT_UINPUT=y" not in fragment:
         die("fragment does not build uinput in")
+    if "CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y" not in fragment:
+        die("fragment does not enable fbcon rotation")
+    if "CONFIG_QCOM_TSENS=y" not in fragment or "CONFIG_SENSORS_PWM_FAN=m" not in fragment:
+        die("fragment does not pin the thermal and fan drivers")
+    if "CONFIG_QCOM_LMH=y" in fragment or "CONFIG_QCOM_LMH=m" in fragment:
+        die("fragment enables LMH, which sm8550.dtsi does not describe")
+    if "CONFIG_EROFS_FS=y" not in fragment:
+        die("fragment does not build erofs in")
     kernel_workflow = (REPO / ".github" / "workflows" / "kernel.yml").read_text(encoding="utf-8")
     if 'branches: [main, "cursor/**"]' not in kernel_workflow:
         die("kernel workflow does not run on cursor branches")

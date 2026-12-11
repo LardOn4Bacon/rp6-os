@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Install the Gamescope session files into a root. No packages are emerged.
 
-build_sd_image.py calls this so the SD image carries the service even
-before gamescope is installed. session_qemu.py calls it after emerge -G.
-The service exits immediately when /usr/bin/gamescope is absent, which is
-how the stage image still reaches RP6OS_READY.
+build_sd_image.py calls this after gamescope is installed from the binhost.
+session_qemu.py calls it after emerge -G. The service still returns
+immediately when /usr/bin/gamescope is absent.
 """
 
 from __future__ import annotations

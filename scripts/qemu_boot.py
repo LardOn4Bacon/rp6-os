@@ -32,6 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sd_layout import (  # noqa: E402
+    FBCON_ROTATE,
     QEMU_CONSOLE,
     REPO,
     LayoutError,
@@ -603,7 +604,7 @@ def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str
         cmdline = (boot / "cmdline.txt").read_text(encoding="utf-8", errors="replace")
         if f"slot={slot}" not in bls or f"rp6os.slot={slot}" not in cmdline:
             die(f"slot {slot} early log lost the slot\n{bls}\n{cmdline}")
-        if "console=tty1" not in cmdline or "fbcon=rotate:1" not in cmdline:
+        if "console=tty1" not in cmdline or FBCON_ROTATE not in cmdline:
             die(f"slot {slot} command line lost the panel console\n{cmdline}")
         openrc_log = (boot / "openrc.txt").read_text(encoding="utf-8", errors="replace")
         if "service=" not in openrc_log:

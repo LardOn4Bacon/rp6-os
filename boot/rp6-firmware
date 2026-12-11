@@ -6,12 +6,18 @@ for the signed files the devicetree names under
 qcom/sm8550/retroidpocket/rp6/ and copies them onto the SD root.
 
 Hard rule: never write, partition, or mount read-write any internal
-UFS partition. UFS is a SCSI disk whose driver is ufshcd (/dev/sd*).
-The SD card is mmcblk. Mount options come from mount_options() and
-always start with ro. ext4 uses ro,noload so a journal is not replayed.
+UFS partition. UFS is a SCSI disk. /sys/block/sdX/device/driver is the
+SCSI disk driver (sd), not the host. The host's proc_name is ufshcd,
+or an ancestor driver's name contains ufshcd (ufshcd-qcom). The SD
+card is mmcblk and is never mounted here. Mount options come from
+mount_options() and always start with ro. ext4 uses ro,noload so a
+journal is not replayed. vfat, erofs, and squashfs use ro.
+
+The 590d1d1 card logged "no ufshcd firmware partition" on a machine
+whose dmesg showed ufshcd disks sda through sdf. That build matched
+the SCSI disk driver, which is sd, so it never read PARTNAME.
 
 QEMU virt has no ufshcd disk. The service logs that and exits 0.
-Nothing here has been run on the Pocket 6.
 """
 
 from __future__ import annotations
@@ -21,19 +27,30 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 DEADLINE_SECONDS = 90
 MOUNT_TIMEOUT = 15
+BLKID_TIMEOUT = 4
 MAX_BLOB = 80 * 1024 * 1024
 DEST_ROOT = Path("/lib/firmware/qcom/sm8550/retroidpocket/rp6")
 STATUS = Path("/run/rp6-firmware/status")
+SYS_BLOCK = Path("/sys/block")
+# Qualcomm SM8550/QCS8550 GPT names that carry signed firmware.
+# userdata, super, and the SD card are not in this set.
 PART_ALLOW = frozenset(
     {
         "modem",
         "modem_a",
         "modem_b",
+        "dsp",
+        "dsp_a",
+        "dsp_b",
+        "bluetooth",
+        "bluetooth_a",
+        "bluetooth_b",
         "vendor",
         "vendor_a",
         "vendor_b",
@@ -42,6 +59,17 @@ PART_ALLOW = frozenset(
         "vendor_dlkm_b",
         "persist",
     }
+)
+# Directories Android and Qualcomm images use for these files. find
+# still walks the whole read-only mount; the prefixes are what the
+# status line records.
+SEARCH_PREFIXES = (
+    "image",
+    "firmware",
+    "etc/firmware",
+    "vendor/firmware",
+    "lib/firmware",
+    "usr/lib/firmware",
 )
 # DT firmware-name targets. a740_zap.mbn is the redistributable file
 # already installed at qcom/sm8550/a740_zap.mbn and is not replaced.
@@ -53,6 +81,20 @@ COPY_AS = {
     "aw883xx_acf.bin": "aw883xx_acf.bin",
 }
 SPLIT_STEMS = ("adsp", "adsp_dtb", "cdsp", "cdsp_dtb")
+SKIP_DISK_DIRS = frozenset(
+    {
+        "queue",
+        "holders",
+        "slaves",
+        "bdi",
+        "trace",
+        "power",
+        "subsystem",
+        "device",
+        "integrity",
+        "mq",
+    }
+)
 
 
 def mount_options(fstype: str) -> str:
@@ -73,6 +115,11 @@ def mount_options(fstype: str) -> str:
     if not opts.startswith("ro") or "rw" in opts.split(","):
         raise RuntimeError(f"refusing mount options {opts}")
     return opts
+
+
+def mount_argv(device: str, target: Path, fstype: str) -> list[str]:
+    opts = mount_options(fstype)
+    return ["mount", "-t", fstype, "-o", opts, device, str(target)]
 
 
 def driver_is_ufs(driver: str) -> bool:
@@ -125,20 +172,69 @@ def qemu_virt() -> bool:
     return b"linux,dummy-virt" in blob.split(b"\0")
 
 
-def block_driver(disk: str) -> str:
-    link = Path("/sys/block") / disk / "device" / "driver"
+def _link_name(path: Path) -> str:
     try:
-        return os.path.basename(os.readlink(link))
+        return os.path.basename(os.readlink(path))
     except OSError:
         return ""
 
 
-def partname(node: str) -> str:
-    uevent = Path("/sys/class/block") / node / "uevent"
+def _read_small(path: Path) -> str:
     try:
-        text = uevent.read_text(encoding="utf-8", errors="replace")
+        return path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return ""
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def ancestor_ufs_driver(start: Path, root: Path) -> str:
+    """Walk from a resolved SCSI device up to a ufshcd host.
+
+    The first driver link is usually sd. Matching stops there on the
+    590d1d1 image, which is why every UFS partition was skipped. The
+    walk stays under `root` (/sys on the device).
+    """
+    current = start
+    for _ in range(12):
+        if not _inside(current, root):
+            break
+        driver = _link_name(current / "driver")
+        if driver_is_ufs(driver):
+            return driver
+        proc_name = _read_small(current / "proc_name")
+        if driver_is_ufs(proc_name):
+            return proc_name
+        parent = current.parent
+        if parent == current or not _inside(parent, root):
+            break
+        current = parent
+    return ""
+
+
+def disk_ufs_driver(sys_block: Path, disk: str) -> str:
+    device = sys_block / disk / "device"
+    try:
+        resolved = device.resolve()
+    except OSError:
+        return ""
+    if not resolved.exists():
+        return ""
+    return ancestor_ufs_driver(resolved, sys_block.parent)
+
+
+def immediate_driver(sys_block: Path, disk: str) -> str:
+    return _link_name(sys_block / disk / "device" / "driver")
+
+
+def partname(node: Path) -> str:
+    text = _read_small(node / "uevent")
     for line in text.splitlines():
         if line.startswith("PARTNAME="):
             return line.split("=", 1)[1].strip()
@@ -146,36 +242,63 @@ def partname(node: str) -> str:
 
 
 def blkid_type(device: str) -> str:
-    proc = run_timeout(["blkid", "-s", "TYPE", "-o", "value", device], 8)
+    proc = run_timeout(["blkid", "-s", "TYPE", "-o", "value", device], BLKID_TIMEOUT)
     return (proc.stdout or "").strip().lower()
 
 
-def ufs_partitions() -> list[tuple[str, str]]:
-    found: list[tuple[str, str]] = []
-    sys_block = Path("/sys/block")
+def scan_block(sys_block: Path) -> tuple[str, list[dict[str, str]]]:
+    """Classify every disk. Only ufshcd disks contribute partitions.
+
+    The returned rows are the only devices blkid and mount may see.
+    """
+    reports: list[str] = []
+    rows: list[dict[str, str]] = []
     if not sys_block.is_dir():
-        return found
-    for disk in sorted(sys_block.iterdir()):
-        if not disk.name.startswith("sd"):
-            continue
-        if not driver_is_ufs(block_driver(disk.name)):
+        return "block-drivers: none", rows
+    for disk in sorted(path for path in sys_block.iterdir() if path.is_dir()):
+        immediate = immediate_driver(sys_block, disk.name)
+        host = disk_ufs_driver(sys_block, disk.name)
+        reports.append(f"{disk.name} driver={immediate or '-'} host={host or '-'}")
+        if not host:
             continue
         for child in sorted(disk.iterdir()):
-            if not child.name.startswith(disk.name):
+            if child.name in SKIP_DISK_DIRS or not child.name.startswith(disk.name):
                 continue
-            label = partname(child.name)
-            if part_allowed(label):
-                found.append((f"/dev/{child.name}", label))
-    return found
+            try:
+                if not child.is_dir():
+                    continue
+            except OSError:
+                continue
+            rows.append(
+                {
+                    "disk": disk.name,
+                    "node": child.name,
+                    "partname": partname(child),
+                    "driver": host,
+                    "device": f"/dev/{child.name}",
+                }
+            )
+    line = "block-drivers: " + ("; ".join(reports) if reports else "none")
+    return line, rows
+
+
+def partition_log(rows: list[dict[str, str]], types: dict[str, str]) -> list[str]:
+    if not rows:
+        return ["ufshcd-partitions: none"]
+    lines = ["ufshcd-partitions:"]
+    for row in rows:
+        label = row["partname"] or "-"
+        fstype = types.get(row["device"]) or "none"
+        lines.append(
+            f"{row['node']} PARTNAME={label} TYPE={fstype} driver={row['driver']}"
+        )
+    return lines
 
 
 def mount_ro(device: str, target: Path, fstype: str) -> None:
-    opts = mount_options(fstype)
+    argv = mount_argv(device, target, fstype)
     target.mkdir(parents=True, exist_ok=True)
-    proc = run_timeout(
-        ["mount", "-t", fstype, "-o", opts, device, str(target)],
-        MOUNT_TIMEOUT,
-    )
+    proc = run_timeout(argv, MOUNT_TIMEOUT)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or "mount failed").strip())
 
@@ -195,18 +318,22 @@ def _on_term(_signum: int, _frame: object) -> None:
     raise SystemExit(0)
 
 
-def copy_file(src: Path, dest: Path) -> str:
+def copy_file(src: Path, dest: Path, mount: Path) -> str:
     try:
         size = src.stat().st_size
     except OSError as exc:
         return f"{src.name}: {exc}"
     if size <= 0 or size > MAX_BLOB:
         return f"{src.name}: size {size} refused"
+    try:
+        rel = src.relative_to(mount).as_posix()
+    except ValueError:
+        rel = src.name
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".tmp")
     shutil.copyfile(src, tmp)
     os.replace(tmp, dest)
-    return f"{dest.relative_to(Path('/lib/firmware'))} bytes={size}"
+    return f"{dest.relative_to(Path('/lib/firmware'))} from={rel} bytes={size}"
 
 
 def harvest(tree: Path, notes: list[str]) -> None:
@@ -229,15 +356,15 @@ def harvest(tree: Path, notes: list[str]) -> None:
         src = by_name.get(name)
         if src is None:
             continue
-        notes.append(copy_file(src, DEST_ROOT / dest_name))
+        notes.append(copy_file(src, DEST_ROOT / dest_name, tree))
     for stem in SPLIT_STEMS:
         header = by_name.get(stem + ".mdt")
         if header is None:
             continue
-        notes.append(copy_file(header, DEST_ROOT / header.name))
+        notes.append(copy_file(header, DEST_ROOT / header.name, tree))
         for name, src in sorted(by_name.items()):
             if name.startswith(stem + ".b"):
-                notes.append(copy_file(src, DEST_ROOT / name))
+                notes.append(copy_file(src, DEST_ROOT / name, tree))
 
 
 def kick_adsp() -> str:
@@ -275,18 +402,38 @@ def kick_adsp() -> str:
     return "; ".join(notes) or "no adsp platform device"
 
 
-def copy_from_ufs(deadline: float) -> list[str]:
+def copy_from_ufs(
+    deadline: float,
+    sys_block: Path = SYS_BLOCK,
+    blkid=blkid_type,
+) -> list[str]:
     notes: list[str] = []
-    parts = ufs_partitions()
-    if not parts:
+    report, rows = scan_block(sys_block)
+    notes.append(report)
+    notes.append("search-prefixes=" + ",".join(SEARCH_PREFIXES))
+    types: dict[str, str] = {}
+    for row in rows:
+        if time.monotonic() > deadline:
+            types[row["device"]] = "deadline"
+            continue
+        found = blkid(row["device"])
+        types[row["device"]] = found or "none"
+    notes.extend(partition_log(rows, types))
+    if not rows:
+        notes.append("no ufshcd disk")
+        return notes
+    chosen = [row for row in rows if part_allowed(row["partname"])]
+    if not chosen:
         notes.append("no ufshcd firmware partition")
         return notes
-    for device, label in parts:
+    for row in chosen:
         if time.monotonic() > deadline:
             notes.append("deadline before remaining partitions")
             break
-        fstype = blkid_type(device)
-        if not fstype:
+        label = row["partname"]
+        device = row["device"]
+        fstype = types.get(device) or "none"
+        if fstype in {"", "none", "deadline"}:
             notes.append(f"{label} {device}: no fstype")
             continue
         try:
@@ -315,7 +462,7 @@ def main_copy() -> int:
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
     deadline = time.monotonic() + DEADLINE_SECONDS
-    lines = ["untested on device", "mounts are read-only"]
+    lines = ["mounts are read-only"]
     if qemu_virt():
         lines.append("qemu virt: no internal UFS")
         write_status("\n".join(lines))
@@ -329,6 +476,79 @@ def main_copy() -> int:
     return 0
 
 
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _link(path: Path, target: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.exists():
+        path.unlink()
+    path.symlink_to(target)
+
+
+def _fake_sys(base: Path) -> None:
+    """A sysfs-shaped tree. sda is ufshcd behind the sd driver.
+
+    sdb is virtio. sdc is a USB disk whose SCSI driver is also sd.
+    mmcblk0 is the card this image booted. Only sda may be selected.
+    """
+    scsi = (
+        base
+        / "devices/platform/soc/1d84000.ufshc/host0/target0:0:0/0:0:0:0"
+    )
+    _write(base / "bus/platform/drivers/ufshcd-qcom/.keep", "")
+    _write(base / "bus/scsi/drivers/sd/.keep", "")
+    _write(base / "devices/platform/soc/1d84000.ufshc/host0/proc_name", "ufshcd\n")
+    _write(scsi / "vendor", "UFSH")
+    _link(
+        base / "devices/platform/soc/1d84000.ufshc/driver",
+        "../../../../bus/platform/drivers/ufshcd-qcom",
+    )
+    _link(scsi / "driver", "../../../../../../../bus/scsi/drivers/sd")
+    _link(
+        base / "block/sda/device",
+        "../../devices/platform/soc/1d84000.ufshc/host0/target0:0:0/0:0:0:0",
+    )
+    _link(base / "block/sda/device/driver", os.readlink(scsi / "driver"))
+    parts = {
+        "sda1": "modem_a",
+        "sda2": "dsp_a",
+        "sda3": "bluetooth_b",
+        "sda4": "vendor_a",
+        "sda5": "userdata",
+        "sda6": "super",
+        "sda7": "persist",
+    }
+    for node, label in parts.items():
+        _write(base / "block/sda" / node / "uevent", f"PARTNAME={label}\nMAJOR=8\n")
+
+    virtio = base / "devices/virtio/virtio0"
+    _write(base / "bus/virtio/drivers/virtio_blk/.keep", "")
+    _write(virtio / "vendor", "virt")
+    _link(virtio / "driver", "../../../bus/virtio/drivers/virtio_blk")
+    _link(base / "block/sdb/device", "../../devices/virtio/virtio0")
+    _write(base / "block/sdb/sdb1/uevent", "PARTNAME=modem_a\n")
+
+    usb = base / "devices/platform/usb/host1/target1:0:0/1:0:0:0"
+    _write(base / "devices/platform/usb/host1/proc_name", "usb-storage\n")
+    _write(usb / "vendor", "USB")
+    _link(usb / "driver", "../../../../../../bus/scsi/drivers/sd")
+    _link(
+        base / "block/sdc/device",
+        "../../devices/platform/usb/host1/target1:0:0/1:0:0:0",
+    )
+    _write(base / "block/sdc/sdc1/uevent", "PARTNAME=vendor_a\n")
+
+    mmc = base / "devices/platform/sdhci/mmc0"
+    _write(base / "bus/mmc/drivers/mmcblk/.keep", "")
+    _write(mmc / "vendor", "mmc")
+    _link(mmc / "driver", "../../../../bus/mmc/drivers/mmcblk")
+    _link(base / "block/mmcblk0/device", "../../devices/platform/sdhci/mmc0")
+    _write(base / "block/mmcblk0/mmcblk0p1/uevent", "PARTNAME=modem_a\n")
+
+
 def self_test() -> None:
     if mount_options("ext4") != "ro,noload":
         raise SystemExit("ext4 mount is not ro,noload")
@@ -336,28 +556,91 @@ def self_test() -> None:
         raise SystemExit("vfat mount is not ro")
     if mount_options("erofs") != "ro":
         raise SystemExit("erofs mount is not ro")
+    if mount_options("squashfs") != "ro":
+        raise SystemExit("squashfs mount is not ro")
     for fstype in ("ext2", "ext3", "ext4", "f2fs", "erofs", "squashfs", "vfat", "exfat"):
         opts = mount_options(fstype)
+        argv = mount_argv("/dev/sda1", Path("/run/rp6-firmware/x"), fstype)
+        if argv[argv.index("-o") + 1] != opts:
+            raise SystemExit(f"mount argv drifted for {fstype}")
         if not opts.startswith("ro") or "rw" in opts.split(","):
             raise SystemExit(f"{fstype} options are {opts}")
+        if "rw" in argv or "defaults" in argv:
+            raise SystemExit(f"mount argv is not read-only: {argv}")
     try:
         mount_options("btrfs")
     except RuntimeError:
         pass
     else:
         raise SystemExit("unknown fstype was accepted")
-    if not driver_is_ufs("ufshcd") or driver_is_ufs("virtio_blk") or driver_is_ufs("sdhci"):
+    if not driver_is_ufs("ufshcd") or not driver_is_ufs("ufshcd-qcom"):
         raise SystemExit("ufs driver match drifted")
-    if not part_allowed("modem_a") or part_allowed("userdata") or part_allowed("super"):
-        raise SystemExit("partition allow-list drifted")
+    if driver_is_ufs("sd") or driver_is_ufs("virtio_blk") or driver_is_ufs("mmcblk") or driver_is_ufs("usb-storage"):
+        raise SystemExit("non-ufs driver matched ufshcd")
+    for name in ("modem_a", "dsp_a", "dsp_b", "bluetooth_a", "bluetooth_b", "vendor_a", "persist"):
+        if not part_allowed(name):
+            raise SystemExit(f"{name} fell off the allow-list")
+    for name in ("userdata", "super", "system_a", "boot_a"):
+        if part_allowed(name):
+            raise SystemExit(f"{name} is mountable")
     source = Path(__file__).read_text(encoding="utf-8").split("def self_test", 1)[0]
     for banned in ("mkfs.", "sfdisk", "parted", "wipefs", "dd of="):
         if banned in source:
             raise SystemExit(f"script contains {banned}")
-    if '"-o", opts' not in source and "'-o', opts" not in source:
-        raise SystemExit("mount does not pass mount_options()")
+    if "mount_argv(" not in source:
+        raise SystemExit("mount does not go through mount_argv()")
     if '["mount"' in source and '"defaults"' in source:
         raise SystemExit("mount uses defaults")
+
+    base = Path(tempfile.mkdtemp(prefix="rp6-fw-"))
+    try:
+        _fake_sys(base)
+        calls: list[str] = []
+
+        def fake_blkid(device: str) -> str:
+            calls.append(device)
+            return {
+                "/dev/sda1": "vfat",
+                "/dev/sda2": "ext4",
+                "/dev/sda3": "erofs",
+                "/dev/sda4": "squashfs",
+                "/dev/sda7": "ext4",
+            }.get(device, "")
+
+        report, rows = scan_block(base / "block")
+        disks = {row["disk"] for row in rows}
+        nodes = {row["node"] for row in rows}
+        if disks != {"sda"}:
+            raise SystemExit(f"ufs scan touched {sorted(disks)} report={report}")
+        if nodes != {"sda1", "sda2", "sda3", "sda4", "sda5", "sda6", "sda7"}:
+            raise SystemExit(f"partition map drifted: {sorted(nodes)}")
+        if "host=ufshcd" not in report or "sdb driver=virtio_blk host=-" not in report:
+            raise SystemExit(f"driver report drifted: {report}")
+        if "mmcblk0" not in report or "sdc " not in report:
+            raise SystemExit(f"non-ufs disks missing from the report: {report}")
+        types = {row["device"]: fake_blkid(row["device"]) or "none" for row in rows}
+        if any(not device.startswith("/dev/sda") for device in calls):
+            raise SystemExit(f"blkid ran on a non-ufshcd disk: {calls}")
+        chosen = [row["device"] for row in rows if part_allowed(row["partname"])]
+        if chosen != ["/dev/sda1", "/dev/sda2", "/dev/sda3", "/dev/sda4", "/dev/sda7"]:
+            raise SystemExit(f"mount plan drifted: {chosen}")
+        if "/dev/sda5" in chosen or "/dev/sda6" in chosen:
+            raise SystemExit("userdata or super would be mounted")
+        log = "\n".join(partition_log(rows, types))
+        for needle in (
+            "sda1 PARTNAME=modem_a TYPE=vfat",
+            "sda2 PARTNAME=dsp_a TYPE=ext4",
+            "sda3 PARTNAME=bluetooth_b TYPE=erofs",
+            "sda4 PARTNAME=vendor_a TYPE=squashfs",
+            "sda5 PARTNAME=userdata TYPE=none",
+            "sda7 PARTNAME=persist TYPE=ext4",
+        ):
+            if needle not in log:
+                raise SystemExit(f"partition log missing {needle}\n{log}")
+        if "sdb" in log or "mmcblk" in log or "sdc" in log:
+            raise SystemExit(f"partition log names a non-ufshcd disk\n{log}")
+    finally:
+        shutil.rmtree(base)
     print("self-test ok", flush=True)
 
 

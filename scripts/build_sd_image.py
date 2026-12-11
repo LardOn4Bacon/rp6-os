@@ -59,6 +59,7 @@ from sd_layout import (  # noqa: E402
     counted_name,
     dtb_ok,
     image_ok,
+    FBCON_ROTATE,
     load_layout,
     mbr_partuuid,
     mib_to_sectors,
@@ -130,6 +131,10 @@ PROVENANCE = (
     "KERNEL_RUN_ID",
     "KERNEL_SHA",
     "KERNEL_SELECT",
+    "BINHOST_RUN",
+    "BINHOST_RUN_ID",
+    "BINHOST_SHA",
+    "BINHOST_SELECT",
 )
 
 
@@ -141,6 +146,7 @@ def check_provenance(found: dict[str, str]) -> None:
     for label, select_key, sha_key in (
         ("stage", "STAGE_SELECT", "STAGE_SHA"),
         ("kernel", "KERNEL_SELECT", "KERNEL_SHA"),
+        ("binhost", "BINHOST_SELECT", "BINHOST_SHA"),
     ):
         select = found[select_key]
         if select not in ("same-sha", "reuse-unchanged"):
@@ -469,6 +475,12 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
     from install_firmware import install as install_firmware
 
     firmware_info = install_firmware(root)
+    binhost_dir = inputs.get("BINHOST_DIR", "")
+    if not binhost_dir:
+        die("BINHOST_DIR is required (fetch_image_inputs.py writes it)")
+    from install_device_packages import install as install_device_packages
+
+    install_device_packages(root, Path(binhost_dir))
     cleanup_build_debris(root)
     portage_omitted = omit_portage_tree(root)
     print(f"omitted portage tree bytes={portage_omitted}", flush=True)
@@ -722,6 +734,11 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         ("kernel_run_id", inputs.get("KERNEL_RUN_ID", "")),
         ("kernel_sha", inputs.get("KERNEL_SHA", "")),
         ("kernel_select", inputs.get("KERNEL_SELECT", "")),
+        ("binhost_run", inputs.get("BINHOST_RUN", "")),
+        ("binhost_run_id", inputs.get("BINHOST_RUN_ID", "")),
+        ("binhost_sha", inputs.get("BINHOST_SHA", "")),
+        ("binhost_select", inputs.get("BINHOST_SELECT", "")),
+        ("gamescope", "installed"),
     ]
     text = "".join(f"{key}={value}\n" for key, value in rows)
     (out / "sd-image-manifest.txt").write_text(text, encoding="utf-8")
@@ -766,10 +783,12 @@ def self_test() -> None:
         die("device entries contain the QEMU console")
     if not text_a.endswith("console=tty1\n") and "console=tty1\n" not in text_a:
         die("slot A does not end its consoles on tty1")
-    if "fbcon=rotate:1" not in text_a or "console=ttyMSM0,115200 console=tty1" not in text_a:
+    if FBCON_ROTATE not in text_a or "console=ttyMSM0,115200 console=tty1" not in text_a:
         die("slot A is missing fbcon rotation or the panel console")
-    if "fbcon=rotate:1" not in text_b or "console=tty1" not in text_b:
+    if FBCON_ROTATE not in text_b or "console=tty1" not in text_b:
         die("slot B is missing the panel console")
+    if "fbcon=rotate:1" in text_a or "fbcon=rotate:1" in text_b:
+        die("entries still use fbcon=rotate:1, which is the opposite of the panel hint")
     if mbr_partuuid(layout, 2) not in text_a or mbr_partuuid(layout, 3) not in text_b:
         die("entries lost their root PARTUUID")
     esp_sectors = mib_to_sectors(int(layout["ESP_MIB"]))
@@ -893,6 +912,10 @@ def self_test() -> None:
                 "KERNEL_RUN_ID=2",
                 "KERNEL_SHA=abc",
                 "KERNEL_SELECT=same-sha",
+                "BINHOST_RUN=https://example.test/3",
+                "BINHOST_RUN_ID=3",
+                "BINHOST_SHA=abc",
+                "BINHOST_SELECT=same-sha",
                 "",
             ]
         ),

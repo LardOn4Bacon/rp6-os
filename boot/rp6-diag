@@ -434,32 +434,113 @@ def bls_text(slot: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+_SYSFS_SKIP = frozenset({"power", "subsystem", "device", "driver", "firmware_node"})
+
+
 def sysfs_lines(root: Path, names: tuple[str, ...], limit: int = 80) -> str:
+    """Read attributes under a sysfs class.
+
+    Class entries such as card0 and thermal_zone0 are symlinks.
+    os.walk does not follow them, which made drm.txt, thermal.txt, and
+    fan.txt report "none" on the 590d1d1 device boot after msm and the
+    thermal class had registered. Descend one level into those symlinks.
+    Do not follow `device` back into the platform tree.
+    """
     if not root.is_dir():
         return f"{root}: absent\n"
     lines: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in {"power", "subsystem", "device", "driver", "firmware_node"})
-        for name in sorted(filenames):
-            if name not in names:
+
+    def walk(directory: Path, depth: int) -> None:
+        if depth > 1 or len(lines) >= limit:
+            return
+        try:
+            entries = sorted(directory.iterdir(), key=lambda item: item.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name in _SYSFS_SKIP or len(lines) >= limit:
                 continue
-            path = Path(dirpath) / name
-            text = read_sysfs(path, 512)
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                continue
+            if is_dir:
+                if depth < 1:
+                    walk(entry, depth + 1)
+                continue
+            if entry.name not in names:
+                continue
+            text = read_sysfs(entry, 512)
             if not text:
                 continue
-            lines.append(f"{path.relative_to(root)}: {text.replace(chr(10), ' | ')}")
-            if len(lines) >= limit:
-                break
-        if len(lines) >= limit:
-            break
+            try:
+                rel = entry.relative_to(root)
+            except ValueError:
+                rel = Path(entry.name)
+            lines.append(f"{rel}: {text.replace(chr(10), ' | ')}")
+
+    walk(root, 0)
     if not lines:
         return f"{root.name}: none\n"
     return "\n".join(lines) + "\n"
 
 
+def _drm_driver_name(card: Path) -> str:
+    driver = ""
+    link = card / "device" / "driver"
+    try:
+        if link.exists() or link.is_symlink():
+            driver = os.path.basename(os.readlink(link))
+    except OSError:
+        driver = ""
+    if driver:
+        return driver
+    uevent = read_sysfs(card / "device" / "uevent", 2048)
+    for line in uevent.splitlines():
+        if line.startswith("DRIVER="):
+            return line.split("=", 1)[1].strip() or "unknown"
+    return "unknown"
+
+
+def render_drm(root: Path) -> str:
+    """name, connectors, status, and modes for /sys/class/drm/card*."""
+    if not root.is_dir():
+        return "drm: absent\n"
+    try:
+        children = sorted(root.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return "drm: unreadable\n"
+    cards: list[Path] = []
+    connectors: list[Path] = []
+    for child in children:
+        if not child.name.startswith("card"):
+            continue
+        try:
+            if not child.is_dir():
+                continue
+        except OSError:
+            continue
+        if "-" in child.name:
+            connectors.append(child)
+        else:
+            cards.append(child)
+    if not cards and not connectors:
+        return "drm: none\n"
+    lines: list[str] = []
+    for card in cards:
+        lines.append(f"{card.name} name={_drm_driver_name(card)}")
+    for conn in connectors:
+        status = read_sysfs(conn / "status", 128) or "none"
+        enabled = read_sysfs(conn / "enabled", 128) or "none"
+        modes = read_sysfs(conn / "modes", 4096).replace("\n", " ").strip() or "none"
+        lines.append(f"{conn.name} status={status} enabled={enabled} modes={modes}")
+    if not lines:
+        return "drm: none\n"
+    return "\n".join(lines) + "\n"
+
+
 def drm_text() -> str:
-    root = Path("/sys/class/drm")
-    body = sysfs_lines(root, ("status", "enabled", "modes", "dpms", "connector_id"))
+    body = render_drm(Path("/sys/class/drm"))
     modetest = shutil.which("modetest")
     if not modetest:
         return body + "modetest: absent\n"
@@ -1101,6 +1182,56 @@ def self_test() -> None:
         "pull both triggers, press both rear paddles"
     ):
         raise SystemExit("prompt drifted")
+    sysfs = scratch / "sys"
+    card = sysfs / "devices/platform/ae01000.display-controller/drm/card0"
+    conn = sysfs / "devices/platform/ae01000.display-controller/drm/card0-DSI-1"
+    card.mkdir(parents=True)
+    conn.mkdir(parents=True)
+    (card / "device").mkdir()
+    driver = sysfs / "bus/platform/drivers/msm"
+    driver.mkdir(parents=True)
+    (card / "device" / "driver").symlink_to("../../../../../../bus/platform/drivers/msm")
+    (card / "device" / "uevent").write_text("DRIVER=msm\nOF_NAME=display-controller\n", encoding="utf-8")
+    (conn / "status").write_text("connected\n", encoding="utf-8")
+    (conn / "enabled").write_text("enabled\n", encoding="utf-8")
+    (conn / "modes").write_text("1080x1920\n1920x1080\n", encoding="utf-8")
+    drm_class = sysfs / "class/drm"
+    drm_class.mkdir(parents=True)
+    (drm_class / "card0").symlink_to("../../devices/platform/ae01000.display-controller/drm/card0")
+    (drm_class / "card0-DSI-1").symlink_to("../../devices/platform/ae01000.display-controller/drm/card0-DSI-1")
+    # The old os.walk path did not follow these symlinks and reported
+    # "drm: none" while dmesg showed msm on minor 0.
+    rendered = render_drm(drm_class)
+    for needle in (
+        "card0 name=msm",
+        "card0-DSI-1 status=connected",
+        "enabled=enabled",
+        "modes=1080x1920 1920x1080",
+    ):
+        if needle not in rendered:
+            raise SystemExit(f"drm render missing {needle}\n{rendered}")
+    if rendered.startswith("drm: none"):
+        raise SystemExit("drm render ignored card symlinks")
+    zone = sysfs / "devices/thermal/thermal_zone0"
+    zone.mkdir(parents=True)
+    (zone / "type").write_text("cpu-0-0-0\n", encoding="utf-8")
+    (zone / "temp").write_text("45000\n", encoding="utf-8")
+    thermal = sysfs / "class/thermal"
+    thermal.mkdir(parents=True)
+    (thermal / "thermal_zone0").symlink_to("../../devices/thermal/thermal_zone0")
+    thermal_text = sysfs_lines(thermal, ("type", "temp", "cur_state", "max_state"))
+    if "thermal: none" in thermal_text or "cpu-0-0-0" not in thermal_text or "45000" not in thermal_text:
+        raise SystemExit(f"thermal class symlink was skipped\n{thermal_text}")
+    hwmon_dev = sysfs / "devices/pwm-fan/hwmon0"
+    hwmon_dev.mkdir(parents=True)
+    (hwmon_dev / "name").write_text("pwmfan\n", encoding="utf-8")
+    (hwmon_dev / "fan1_input").write_text("3200\n", encoding="utf-8")
+    hwmon = sysfs / "class/hwmon"
+    hwmon.mkdir(parents=True)
+    (hwmon / "hwmon0").symlink_to("../../devices/pwm-fan/hwmon0")
+    fan_text = sysfs_lines(hwmon, ("name", "fan1_input", "fan2_input", "pwm1", "pwm1_enable"))
+    if "hwmon: none" in fan_text or "pwmfan" not in fan_text or "3200" not in fan_text:
+        raise SystemExit(f"hwmon class symlink was skipped\n{fan_text}")
     print("self-test ok", flush=True)
 
 
