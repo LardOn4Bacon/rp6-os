@@ -5,7 +5,7 @@ The binhost workflow builds the packages. The SD image used to ship the
 stage root only, so /usr/bin/gamescope was absent and rp6-session logged
 RP6OS_SESSION_DEFERRED reason=no-gamescope. This installs the device
 atoms with emerge -G from that binhost: Mesa (Turnip / freedreno),
-elogind, pambase, and gamescope, plus the runtime dependencies those
+dbus, elogind, pambase, and gamescope, plus the runtime dependencies those
 binpkgs pull. FEX is not installed. The QEMU lavapipe Mesa is not
 installed. The compiler is masked so a missing binpkg fails instead of
 compiling.
@@ -16,6 +16,7 @@ this before it omits that tree.
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 import threading
@@ -38,7 +39,13 @@ from binhost import (  # noqa: E402
     write_make_conf,
 )
 
-DEVICE_KEYS = ("MESA_ATOM", "ELOGIND_ATOM", "PAMBASE_ATOM", "GAMESCOPE_ATOM")
+DEVICE_KEYS = (
+    "MESA_ATOM",
+    "DBUS_ATOM",
+    "ELOGIND_ATOM",
+    "PAMBASE_ATOM",
+    "GAMESCOPE_ATOM",
+)
 
 
 class Fail(Exception):
@@ -152,6 +159,14 @@ def install(root: Path, binhost: Path) -> None:
             die("elogind daemon was not installed")
         if not (root / "etc" / "init.d" / "elogind").is_file():
             die("elogind OpenRC service was not installed")
+        dbus_daemon = root / "usr" / "bin" / "dbus-daemon"
+        if not dbus_daemon.is_file() or not os.access(dbus_daemon, os.X_OK):
+            die("sys-apps/dbus did not install /usr/bin/dbus-daemon")
+        if not (root / "etc" / "init.d" / "dbus").is_file():
+            die("sys-apps/dbus did not install /etc/init.d/dbus")
+        passwd = (root / "etc" / "passwd").read_text(encoding="utf-8", errors="replace")
+        if not any(line.startswith("messagebus:") for line in passwd.splitlines()):
+            die("sys-apps/dbus did not create the messagebus user")
         print("RP6_DEVICE_PACKAGES_INSTALLED " + " ".join(atoms), flush=True)
     finally:
         if server is not None:
@@ -164,6 +179,7 @@ def self_test() -> None:
     atoms = device_atoms(pins)
     if atoms != [
         "=media-libs/mesa-26.2.7",
+        "sys-apps/dbus",
         "sys-auth/elogind",
         "sys-auth/pambase",
         "=gui-wm/gamescope-3.17.1",

@@ -347,7 +347,24 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
         die(f"{slot_name} is missing the elogind daemon")
     if not (slot / "etc" / "init.d" / "elogind").is_file():
         die(f"{slot_name} has no elogind OpenRC service")
-    if "gamescope -e -- steam -gamepadui" not in user_script:
+    dbus_daemon = slot / "usr" / "bin" / "dbus-daemon"
+    if not dbus_daemon.is_file() or not os.access(dbus_daemon, os.X_OK):
+        die(f"{slot_name} is missing /usr/bin/dbus-daemon")
+    if not (slot / "etc" / "init.d" / "dbus").is_file():
+        die(f"{slot_name} has no dbus OpenRC service")
+    passwd = (slot / "etc" / "passwd").read_bytes()
+    if b"messagebus:" not in passwd:
+        die(f"{slot_name} has no messagebus user")
+    for service in ("dbus", "elogind"):
+        link = slot / "etc" / "runlevels" / "boot" / service
+        if not link.is_symlink() or os.readlink(link) != f"/etc/init.d/{service}":
+            die(f"{slot_name} {service} is not in the boot runlevel")
+    rc_conf = (slot / "etc" / "rc.conf").read_text(encoding="utf-8", errors="replace")
+    if 'rc_autostart_user="NO"' not in rc_conf:
+        die(f"{slot_name} does not set rc_autostart_user=NO")
+    if 'rc_logger="YES"' not in rc_conf:
+        die(f"{slot_name} does not set rc_logger=YES")
+    if "-e -- steam -gamepadui" not in user_script:
         die(f"{slot_name} session is missing the Big Picture command")
     if "--backend headless" not in user_script:
         die(f"{slot_name} session is missing the QEMU headless backend")
@@ -378,8 +395,19 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
     session_user = (slot / "usr" / "libexec" / "rp6-session-user").read_text(encoding="utf-8")
     if "SDL_GAMECONTROLLERCONFIG_FILE=/usr/share/rp6-os/gamecontrollerdb.txt" not in session_user:
         die(f"{slot_name} session does not export the SDL gamepad map")
-    if "gamescope -e -- steam -gamepadui" not in session_user:
+    if "-e -- steam -gamepadui" not in session_user:
         die(f"{slot_name} session does not start Big Picture")
+    if "--force-orientation right" not in session_user or "-w 1920 -h 1080" not in session_user:
+        die(f"{slot_name} session does not rotate the 1080x1920 panel")
+    if "rp6-turnip-proof" not in session_user:
+        die(f"{slot_name} session does not launch the offline Turnip proof")
+    proof = slot / "usr" / "libexec" / "rp6-turnip-proof"
+    if proof.read_bytes() != (REPO / "boot" / "rp6-turnip-proof").read_bytes():
+        die(f"{slot_name} turnip proof does not match boot/rp6-turnip-proof")
+    if not os.access(proof, os.X_OK):
+        die(f"{slot_name} turnip proof is not executable")
+    if "need dbus elogind" not in (slot / "etc" / "init.d" / "rp6-session").read_text(encoding="utf-8"):
+        die(f"{slot_name} session does not need dbus and elogind")
     if "RP6OS_SESSION_FALLBACK" not in session_user:
         die(f"{slot_name} session has no fallback screen")
     if "timeout 20 rc-service elogind" not in (slot / "etc" / "init.d" / "rp6-session").read_text(encoding="utf-8"):

@@ -149,11 +149,11 @@ def install_ready(root: Path) -> None:
 
 
 def prepare_root(root: Path) -> None:
+    # session_install links dbus and elogind into the boot runlevel and
+    # fails if either init script is missing. This virt boot does not
+    # enable them a second time.
     install_session(root)
     install_ready(root)
-    enable_boot_service(root, "elogind")
-    if (root / "etc" / "init.d" / "dbus").is_file():
-        enable_boot_service(root, "dbus")
     (root / "etc" / "fstab").write_text(
         "/dev/vda / ext4 defaults 0 1\ntmpfs /tmp tmpfs defaults 0 0\n",
         encoding="utf-8",
@@ -394,11 +394,17 @@ def self_test() -> None:
     cmd = qemu_command(Path("/tmp/session.img"), Path("/tmp/Image"), "tcg")
     assert_command(cmd)
     user = (REPO / "boot" / "rp6-session-user").read_text(encoding="utf-8")
-    if "gamescope -e -- steam -gamepadui" not in user:
+    if "-e -- steam -gamepadui" not in user:
         die("device command drifted")
     if "--backend headless" not in user:
         die("headless backend drifted")
+    if "--force-orientation right" not in user or "-w 1920 -h 1080" not in user:
+        die("panel orientation flags drifted")
+    if "rp6-turnip-proof" not in user:
+        die("offline session does not launch the turnip proof")
     init = (REPO / "boot" / "rp6-session.initd").read_text(encoding="utf-8")
+    if "need dbus elogind" not in init:
+        die("session service does not need dbus and elogind")
     if "RP6OS_SESSION_DEFERRED" not in init or "agetty --autologin gamer" not in init:
         die("session service drifted")
     if "RP6OS_SESSION_QEMU_SU" not in init:

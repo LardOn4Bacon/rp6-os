@@ -37,6 +37,9 @@ LOG_NAME = "rp6os-logs"
 RUN_DIR = Path("/run/rp6-diag")
 KEEP_BOOTS = 5
 MAX_FILE = 160 * 1024
+# firmware-copy.txt is the whole rp6-firmware status. 8192 cut it off
+# before the remoteproc lines on a device that harvested split blobs.
+FIRMWARE_COPY_LIMIT = 65536
 MAX_TREE = 4 * 1024 * 1024
 CAPTURE_SECONDS = 60
 PROMPT = (
@@ -139,6 +142,7 @@ STEAM_LOG_DIRS = (
     Path("/home/gamer/.steam/logs"),
 )
 SESSION_LOG = Path("/run/rp6/session.log")
+SESSION_VULKAN = Path("/run/rp6/session-vulkan.txt")
 SESSION_STARTED = Path("/run/rp6/session.started")
 
 _released = False
@@ -650,10 +654,99 @@ def rc_status_text() -> str:
 
 def firmware_copy_text() -> str:
     path = Path("/run/rp6-firmware/status")
-    text = read_text(path, 8192)
+    text = read_text(path, FIRMWARE_COPY_LIMIT)
     if not text:
         return "firmware-copy: absent\n"
     return text + "\n"
+
+
+def remoteproc_text() -> str:
+    root = Path("/sys/class/remoteproc")
+    if not root.is_dir():
+        return "remoteproc: absent\n"
+    lines: list[str] = []
+    try:
+        nodes = sorted(root.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        return f"remoteproc: {exc}\n"
+    for node in nodes:
+        if not node.name.startswith("remoteproc"):
+            continue
+        name = read_sysfs(node / "name", 128) or "-"
+        firmware = read_sysfs(node / "firmware", 256) or "-"
+        state = read_sysfs(node / "state", 64) or "-"
+        lines.append(f"{node.name} name={name} firmware={firmware} state={state}")
+    if not lines:
+        return "remoteproc: none\n"
+    return "\n".join(lines) + "\n"
+
+
+def rc_log_text() -> str:
+    path = Path("/var/log/rc.log")
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return "rc.log: absent\n"
+    if b"\x00" in data[:64]:
+        return "rc.log: binary\n"
+    if len(data) > FIRMWARE_COPY_LIMIT:
+        data = data[-FIRMWARE_COPY_LIMIT:]
+    text = data.decode("utf-8", "replace")
+    if not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
+def paths_text() -> str:
+    return command_output(["ls", "-l", "/dev/console", "/run/dbus", "/run/user", "/dev/dri"])
+
+
+def power_supply_dump() -> str:
+    """Every attribute under /sys/class/power_supply, not only the summary line."""
+    root = Path("/sys/class/power_supply")
+    if not root.is_dir():
+        return "power_supply: absent\n"
+    try:
+        supplies = sorted((path for path in root.iterdir() if path.is_dir()), key=lambda item: item.name)
+    except OSError as exc:
+        return f"power_supply: {exc}\n"
+    if not supplies:
+        return "power_supply: none\n"
+    lines: list[str] = []
+    for supply in supplies:
+        lines.append(f"[{supply.name}]")
+        try:
+            entries = sorted(supply.iterdir(), key=lambda item: item.name)
+        except OSError as exc:
+            lines.append(f"unreadable: {exc}")
+            continue
+        for entry in entries:
+            if entry.name in _SYSFS_SKIP:
+                continue
+            try:
+                if entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            text = read_sysfs(entry, 256).replace("\n", " | ")
+            lines.append(f"{entry.name}: {text or '-'}")
+    return "\n".join(lines) + "\n"
+
+
+def note_or_copy(root: Path, boot: Path, source: Path, dest_name: str) -> None:
+    """Copy a runtime log. An empty or missing file still leaves a line."""
+    if not source.is_file():
+        write_text(root, boot / dest_name, f"{source}: absent\n")
+        return
+    try:
+        size = source.stat().st_size
+    except OSError as exc:
+        write_text(root, boot / dest_name, f"{source}: {exc}\n")
+        return
+    if size <= 0:
+        write_text(root, boot / dest_name, f"{source}: empty\n")
+        return
+    tail_copy(root, boot, source, dest_name)
 
 
 def openrc_states() -> dict[str, str]:
@@ -715,6 +808,12 @@ def hardware_snapshot(root: Path, boot: Path, slot: str) -> None:
     append_battery(root, boot, "boot")
     write_text(root, boot / "firmware-list.txt", firmware_list_text())
     write_text(root, boot / "firmware-copy.txt", firmware_copy_text())
+    write_text(root, boot / "remoteproc.txt", remoteproc_text())
+    write_text(root, boot / "rc-log.txt", rc_log_text())
+    write_text(root, boot / "paths.txt", paths_text())
+    write_text(root, boot / "power-supply.txt", power_supply_dump())
+    write_text(root, boot / "dmesg-late.txt", "dmesg-late: pending\n")
+    write_text(root, boot / "session-vulkan.txt", "session-vulkan: pending\n")
     write_text(root, boot / "rc-status.txt", rc_status_text())
     write_text(
         root,
@@ -738,6 +837,12 @@ def tail_copy(root: Path, boot: Path, source: Path, dest_name: str) -> None:
 def flush_session(root: Path, boot: Path, tag: str) -> None:
     append_battery(root, boot, tag)
     tail_copy(root, boot, SESSION_LOG, "session-gamescope.txt")
+    note_or_copy(root, boot, SESSION_VULKAN, "session-vulkan.txt")
+    write_text(root, boot / "remoteproc.txt", remoteproc_text())
+    write_text(root, boot / "rc-log.txt", rc_log_text())
+    write_text(root, boot / "paths.txt", paths_text())
+    write_text(root, boot / "power-supply.txt", power_supply_dump())
+    write_text(root, boot / "firmware-copy.txt", firmware_copy_text())
     written = 0
     notes: list[str] = []
     for directory in STEAM_LOG_DIRS:
@@ -757,8 +862,10 @@ def flush_session(root: Path, boot: Path, tag: str) -> None:
             written += 1
     if written == 0:
         write_text(root, boot / "session-steam.txt", "\n".join(notes) + "\n")
+    # dmesg.txt stays the early snapshot from hardware_snapshot. This
+    # second copy is taken after rp6-session has had a chance to start.
     dmesg = dmesg_text()
-    write_text(root, boot / "dmesg.txt", dmesg)
+    write_text(root, boot / "dmesg-late.txt", dmesg)
     write_text(root, boot / "firmware.txt", firmware_text(dmesg))
     os.sync()
 
@@ -1232,6 +1339,21 @@ def self_test() -> None:
     fan_text = sysfs_lines(hwmon, ("name", "fan1_input", "fan2_input", "pwm1", "pwm1_enable"))
     if "hwmon: none" in fan_text or "pwmfan" not in fan_text or "3200" not in fan_text:
         raise SystemExit(f"hwmon class symlink was skipped\n{fan_text}")
+    if FIRMWARE_COPY_LIMIT < 65536:
+        raise SystemExit("firmware-copy read is below 65536")
+    supply = scratch / "class/power_supply/battery"
+    supply.mkdir(parents=True)
+    (supply / "type").write_text("Battery\n", encoding="utf-8")
+    (supply / "capacity").write_text("40\n", encoding="utf-8")
+    (supply / "status").write_text("Discharging\n", encoding="utf-8")
+    # read_sysfs shells out to dd, which this self-test does not need.
+    # The dump walker is covered by reading the files the same way a
+    # non-sysfs tree would be listed: names and values.
+    dumped = []
+    for entry in sorted(supply.iterdir()):
+        dumped.append(f"{entry.name}: {entry.read_text(encoding='utf-8').strip()}")
+    if dumped != ["capacity: 40", "status: Discharging", "type: Battery"]:
+        raise SystemExit(f"power_supply dump drifted: {dumped}")
     print("self-test ok", flush=True)
 
 

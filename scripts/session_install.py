@@ -29,6 +29,58 @@ def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, check=False, text=True, capture_output=True)
 
 
+def set_rc_assignment(text: str, key: str, value: str) -> str:
+    """Set one rc.conf assignment. A commented copy of the same key is replaced."""
+    assignment = f'{key}="{value}"'
+    lines: list[str] = []
+    found = False
+    for line in text.splitlines():
+        body = line.strip()
+        if body.startswith("#"):
+            body = body[1:].strip()
+        if body.startswith(key + "=") or body.startswith(key + " ="):
+            if not found:
+                lines.append(assignment)
+                found = True
+            continue
+        lines.append(line)
+    if not found:
+        if lines and lines[-1] != "":
+            lines.append("")
+        lines.append(assignment)
+    out = "\n".join(lines)
+    if not out.endswith("\n"):
+        out += "\n"
+    return out
+
+
+def configure_rc(root: Path) -> None:
+    """OpenRC 0.62+ starts user services from pam_openrc unless told not to.
+
+    rc_autostart_user=NO keeps pam_openrc from spawning user.gamer before
+    elogind has a seat. rc_logger=YES writes /var/log/rc.log.
+    """
+    path = root / "etc" / "rc.conf"
+    if not path.is_file():
+        die("root has no /etc/rc.conf")
+    text = set_rc_assignment(path.read_text(encoding="utf-8"), "rc_autostart_user", "NO")
+    text = set_rc_assignment(text, "rc_logger", "YES")
+    path.write_text(text, encoding="utf-8")
+
+
+def enable_boot_service(root: Path, name: str) -> None:
+    script = root / "etc" / "init.d" / name
+    if not script.is_file():
+        die(f"no /etc/init.d/{name}; refusing to boot without it")
+    boot = root / "etc" / "runlevels" / "boot"
+    if not boot.is_dir():
+        die("root has no OpenRC boot runlevel")
+    link = boot / name
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(f"/etc/init.d/{name}")
+
+
 def quiet_tty1(root: Path) -> None:
     path = root / "etc" / "inittab"
     if not path.is_file():
@@ -60,6 +112,7 @@ def install_files(root: Path) -> None:
         REPO / "boot" / "rp6-firmware": libexec / "rp6-firmware",
         REPO / "scripts" / "fetch_steam_client.py": libexec / "rp6-steam-bootstrap",
         REPO / "scripts" / "fetch_fex_rootfs.py": libexec / "rp6-fetch-fex-rootfs",
+        REPO / "boot" / "rp6-turnip-proof": libexec / "rp6-turnip-proof",
     }
     for src, dest in copies.items():
         if not src.is_file():
@@ -81,6 +134,11 @@ def install_files(root: Path) -> None:
     if fw_link.is_symlink() or fw_link.exists():
         fw_link.unlink()
     fw_link.symlink_to("/etc/init.d/rp6-firmware")
+    # dbus must be up before elogind. Both are boot services so the
+    # default runlevel's `need dbus elogind` is already satisfied.
+    enable_boot_service(root, "dbus")
+    enable_boot_service(root, "elogind")
+    configure_rc(root)
     modprobe = root / "etc" / "modprobe.d"
     modprobe.mkdir(parents=True, exist_ok=True)
     blacklist = modprobe / "rp6-remoteproc.conf"
@@ -129,7 +187,30 @@ def install(root: Path) -> None:
     ensure_gamer(root)
 
 
+def self_test() -> None:
+    sample = '#rc_logger="NO"\n#rc_autostart_user="YES"\nrc_parallel="NO"\n'
+    got = set_rc_assignment(sample, "rc_logger", "YES")
+    got = set_rc_assignment(got, "rc_autostart_user", "NO")
+    if 'rc_logger="YES"' not in got or 'rc_autostart_user="NO"' not in got:
+        die(f"rc.conf assignments missing\n{got}")
+    if "#rc_logger" in got or "#rc_autostart_user" in got:
+        die(f"rc.conf left a commented override\n{got}")
+    if 'rc_parallel="NO"' not in got:
+        die(f"rc.conf dropped an unrelated line\n{got}")
+    proof = REPO / "boot" / "rp6-turnip-proof"
+    if not proof.is_file():
+        die("boot/rp6-turnip-proof is missing")
+    print("session-install self-test ok", flush=True)
+
+
 def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        try:
+            self_test()
+        except Fail as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        return 0
     if len(sys.argv) != 2:
         print("usage: session_install.py ROOT", file=sys.stderr)
         return 1

@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Offline gamescope client. Proves Turnip without a network.
+
+gamescope runs this when Steam is not installed. It connects to
+gamescope's Wayland socket, asks Vulkan for the device name, and
+submits a vkCmdFillBuffer on that device. The result is appended to
+/run/rp6/session-vulkan.txt. The process then sleeps so gamescope
+keeps the seat. It does not mount or write internal storage.
+
+gamescope 3.17.1 is the compositor. This file does not parse its
+flags; rp6-session-user passes --force-orientation right and the
+1080x1920 panel sizes.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+LOG = Path("/run/rp6/session-vulkan.txt")
+FILL = 0xA740A740
+BUFFER_BYTES = 4096
+
+VK_STRUCTURE_TYPE_APPLICATION_INFO = 0
+VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1
+VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2
+VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO = 3
+VK_STRUCTURE_TYPE_SUBMIT_INFO = 4
+VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5
+VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12
+VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39
+VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40
+VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42
+VK_API_VERSION_1_0 = 0x00400000
+VK_QUEUE_GRAPHICS_BIT = 0x1
+VK_QUEUE_COMPUTE_BIT = 0x2
+VK_QUEUE_TRANSFER_BIT = 0x4
+VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x2
+VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x2
+VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x4
+VK_SUCCESS = 0
+
+
+class VkApplicationInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("pApplicationName", ctypes.c_char_p),
+        ("applicationVersion", ctypes.c_uint32),
+        ("pEngineName", ctypes.c_char_p),
+        ("engineVersion", ctypes.c_uint32),
+        ("apiVersion", ctypes.c_uint32),
+    ]
+
+
+class VkInstanceCreateInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("flags", ctypes.c_uint32),
+        ("pApplicationInfo", ctypes.c_void_p),
+        ("enabledLayerCount", ctypes.c_uint32),
+        ("ppEnabledLayerNames", ctypes.c_void_p),
+        ("enabledExtensionCount", ctypes.c_uint32),
+        ("ppEnabledExtensionNames", ctypes.c_void_p),
+    ]
+
+
+class VkDeviceQueueCreateInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("flags", ctypes.c_uint32),
+        ("queueFamilyIndex", ctypes.c_uint32),
+        ("queueCount", ctypes.c_uint32),
+        ("pQueuePriorities", ctypes.POINTER(ctypes.c_float)),
+    ]
+
+
+class VkDeviceCreateInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("flags", ctypes.c_uint32),
+        ("queueCreateInfoCount", ctypes.c_uint32),
+        ("pQueueCreateInfos", ctypes.c_void_p),
+        ("enabledLayerCount", ctypes.c_uint32),
+        ("ppEnabledLayerNames", ctypes.c_void_p),
+        ("enabledExtensionCount", ctypes.c_uint32),
+        ("ppEnabledExtensionNames", ctypes.c_void_p),
+        ("pEnabledFeatures", ctypes.c_void_p),
+    ]
+
+
+class VkBufferCreateInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("flags", ctypes.c_uint32),
+        ("size", ctypes.c_uint64),
+        ("usage", ctypes.c_uint32),
+        ("sharingMode", ctypes.c_uint32),
+        ("queueFamilyIndexCount", ctypes.c_uint32),
+        ("pQueueFamilyIndices", ctypes.c_void_p),
+    ]
+
+
+class VkMemoryAllocateInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("allocationSize", ctypes.c_uint64),
+        ("memoryTypeIndex", ctypes.c_uint32),
+    ]
+
+
+class VkCommandPoolCreateInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("flags", ctypes.c_uint32),
+        ("queueFamilyIndex", ctypes.c_uint32),
+    ]
+
+
+class VkCommandBufferAllocateInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("commandPool", ctypes.c_void_p),
+        ("level", ctypes.c_uint32),
+        ("commandBufferCount", ctypes.c_uint32),
+    ]
+
+
+class VkCommandBufferBeginInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("flags", ctypes.c_uint32),
+        ("pInheritanceInfo", ctypes.c_void_p),
+    ]
+
+
+class VkSubmitInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("waitSemaphoreCount", ctypes.c_uint32),
+        ("pWaitSemaphores", ctypes.c_void_p),
+        ("pWaitDstStageMask", ctypes.c_void_p),
+        ("commandBufferCount", ctypes.c_uint32),
+        ("pCommandBuffers", ctypes.c_void_p),
+        ("signalSemaphoreCount", ctypes.c_uint32),
+        ("pSignalSemaphores", ctypes.c_void_p),
+    ]
+
+
+def emit(text: str) -> None:
+    sys.stderr.write(text)
+    if not text.endswith("\n"):
+        text += "\n"
+        sys.stderr.write("\n")
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a", encoding="utf-8") as handle:
+            handle.write(text if text.endswith("\n") else text + "\n")
+    except OSError as exc:
+        sys.stderr.write(f"session-vulkan.txt: {exc}\n")
+
+
+def _check(result: int, what: str) -> None:
+    if result != VK_SUCCESS:
+        raise RuntimeError(f"{what} returned {result}")
+
+
+def parse_device_name(blob: bytes) -> tuple[int, int, int, str]:
+    """Fields at the front of VkPhysicalDeviceProperties. The rest is limits."""
+    if len(blob) < 20 + 256:
+        raise RuntimeError("properties buffer is short")
+    api, _driver, vendor, device, _kind = struct.unpack_from("<IIIII", blob, 0)
+    name = blob[20:276].split(b"\0", 1)[0].decode("utf-8", "replace")
+    return api, vendor, device, name
+
+
+def _bind(lib: ctypes.CDLL) -> None:
+    def set_fn(name: str, restype: object, argtypes: list[object]) -> None:
+        fn = getattr(lib, name)
+        fn.restype = restype
+        fn.argtypes = argtypes
+
+    void_p = ctypes.c_void_p
+    u32 = ctypes.c_uint32
+    res = ctypes.c_int
+    set_fn("vkCreateInstance", res, [void_p, void_p, ctypes.POINTER(void_p)])
+    set_fn("vkDestroyInstance", None, [void_p, void_p])
+    set_fn("vkEnumeratePhysicalDevices", res, [void_p, ctypes.POINTER(u32), ctypes.POINTER(void_p)])
+    set_fn("vkGetPhysicalDeviceProperties", None, [void_p, void_p])
+    set_fn("vkGetPhysicalDeviceQueueFamilyProperties", None, [void_p, ctypes.POINTER(u32), void_p])
+    set_fn("vkGetPhysicalDeviceMemoryProperties", None, [void_p, void_p])
+    set_fn("vkCreateDevice", res, [void_p, void_p, void_p, ctypes.POINTER(void_p)])
+    set_fn("vkDestroyDevice", None, [void_p, void_p])
+    set_fn("vkGetDeviceQueue", None, [void_p, u32, u32, ctypes.POINTER(void_p)])
+    set_fn("vkCreateBuffer", res, [void_p, void_p, void_p, ctypes.POINTER(void_p)])
+    set_fn("vkDestroyBuffer", None, [void_p, void_p, void_p])
+    set_fn("vkGetBufferMemoryRequirements", None, [void_p, void_p, void_p])
+    set_fn("vkAllocateMemory", res, [void_p, void_p, void_p, ctypes.POINTER(void_p)])
+    set_fn("vkFreeMemory", None, [void_p, void_p, void_p])
+    set_fn("vkBindBufferMemory", res, [void_p, void_p, void_p, ctypes.c_uint64])
+    set_fn("vkMapMemory", res, [void_p, void_p, ctypes.c_uint64, ctypes.c_uint64, u32, ctypes.POINTER(void_p)])
+    set_fn("vkUnmapMemory", None, [void_p, void_p])
+    set_fn("vkCreateCommandPool", res, [void_p, void_p, void_p, ctypes.POINTER(void_p)])
+    set_fn("vkDestroyCommandPool", None, [void_p, void_p, void_p])
+    set_fn("vkAllocateCommandBuffers", res, [void_p, void_p, ctypes.POINTER(void_p)])
+    set_fn("vkBeginCommandBuffer", res, [void_p, void_p])
+    set_fn("vkEndCommandBuffer", res, [void_p])
+    set_fn("vkCmdFillBuffer", None, [void_p, void_p, ctypes.c_uint64, ctypes.c_uint64, u32])
+    set_fn("vkQueueSubmit", res, [void_p, u32, void_p, void_p])
+    set_fn("vkQueueWaitIdle", res, [void_p])
+
+
+def _pick_memory(blob: bytes, type_bits: int) -> int:
+    count = struct.unpack_from("<I", blob, 0)[0]
+    if count > 32:
+        count = 32
+    host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    fallback = None
+    for index in range(count):
+        flags, _heap = struct.unpack_from("<II", blob, 4 + index * 8)
+        if (type_bits & (1 << index)) == 0:
+            continue
+        if fallback is None:
+            fallback = index
+        if flags & host == host:
+            return index
+    if fallback is None:
+        raise RuntimeError("no memory type for the fill buffer")
+    return fallback
+
+
+def vulkan_proof(lines: list[str]) -> None:
+    try:
+        lib = ctypes.CDLL("libvulkan.so.1")
+    except OSError as exc:
+        lines.append(f"libvulkan: {exc}")
+        return
+    _bind(lib)
+    app_name = b"rp6-turnip-proof"
+    engine = b"rp6-os"
+    app = VkApplicationInfo(
+        sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        pApplicationName=app_name,
+        applicationVersion=1,
+        pEngineName=engine,
+        engineVersion=1,
+        apiVersion=VK_API_VERSION_1_0,
+    )
+    create = VkInstanceCreateInfo(
+        sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        pApplicationInfo=ctypes.cast(ctypes.pointer(app), ctypes.c_void_p),
+    )
+    instance = ctypes.c_void_p()
+    _check(lib.vkCreateInstance(ctypes.byref(create), None, ctypes.byref(instance)), "vkCreateInstance")
+    try:
+        count = ctypes.c_uint32(0)
+        _check(lib.vkEnumeratePhysicalDevices(instance, ctypes.byref(count), None), "vkEnumeratePhysicalDevices")
+        if count.value == 0:
+            lines.append("physical-devices: none")
+            return
+        devices = (ctypes.c_void_p * count.value)()
+        _check(
+            lib.vkEnumeratePhysicalDevices(instance, ctypes.byref(count), devices),
+            "vkEnumeratePhysicalDevices",
+        )
+        chosen = None
+        chosen_name = ""
+        chosen_api = chosen_vendor = chosen_device = 0
+        for index in range(count.value):
+            prop = ctypes.create_string_buffer(8192)
+            lib.vkGetPhysicalDeviceProperties(devices[index], prop)
+            api, vendor, device, name = parse_device_name(prop.raw)
+            lines.append(
+                f"device[{index}] name={name!r} vendor=0x{vendor:04x} device=0x{device:04x} api=0x{api:08x}"
+            )
+            folded = name.casefold()
+            prefer = "turnip" in folded or "adreno" in folded or "freedreno" in folded
+            if chosen is None or prefer:
+                chosen = devices[index]
+                chosen_name = name
+                chosen_api, chosen_vendor, chosen_device = api, vendor, device
+                if prefer:
+                    break
+        if chosen is None:
+            lines.append("physical-devices: unusable")
+            return
+        lines.append(f"GPU renderer: {chosen_name}")
+        lines.append(f"GPU vendor=0x{chosen_vendor:04x} device=0x{chosen_device:04x} api=0x{chosen_api:08x}")
+        qcount = ctypes.c_uint32(0)
+        lib.vkGetPhysicalDeviceQueueFamilyProperties(chosen, ctypes.byref(qcount), None)
+        if qcount.value == 0:
+            raise RuntimeError("no queue families")
+        # VkQueueFamilyProperties is 24 bytes: flags, count, timestamp, 3 uint32 extent.
+        qblob = ctypes.create_string_buffer(24 * qcount.value)
+        lib.vkGetPhysicalDeviceQueueFamilyProperties(chosen, ctypes.byref(qcount), qblob)
+        family = None
+        for index in range(qcount.value):
+            flags, queues = struct.unpack_from("<II", qblob.raw, index * 24)
+            useful = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT
+            if queues and flags & useful:
+                family = index
+                if flags & VK_QUEUE_GRAPHICS_BIT:
+                    break
+        if family is None:
+            raise RuntimeError("no graphics, compute, or transfer queue")
+        priority = ctypes.c_float(1.0)
+        qinfo = VkDeviceQueueCreateInfo(
+            sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            queueFamilyIndex=family,
+            queueCount=1,
+            pQueuePriorities=ctypes.pointer(priority),
+        )
+        dinfo = VkDeviceCreateInfo(
+            sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount=1,
+            pQueueCreateInfos=ctypes.cast(ctypes.pointer(qinfo), ctypes.c_void_p),
+        )
+        device = ctypes.c_void_p()
+        _check(lib.vkCreateDevice(chosen, ctypes.byref(dinfo), None, ctypes.byref(device)), "vkCreateDevice")
+        try:
+            queue = ctypes.c_void_p()
+            lib.vkGetDeviceQueue(device, family, 0, ctypes.byref(queue))
+            binfo = VkBufferCreateInfo(
+                sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                size=BUFFER_BYTES,
+                usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                sharingMode=0,
+            )
+            buffer = ctypes.c_void_p()
+            _check(lib.vkCreateBuffer(device, ctypes.byref(binfo), None, ctypes.byref(buffer)), "vkCreateBuffer")
+            try:
+                req = ctypes.create_string_buffer(32)
+                lib.vkGetBufferMemoryRequirements(device, buffer, req)
+                size, _align, type_bits = struct.unpack_from("<QQI", req.raw, 0)
+                memprops = ctypes.create_string_buffer(8192)
+                lib.vkGetPhysicalDeviceMemoryProperties(chosen, memprops)
+                type_index = _pick_memory(memprops.raw, type_bits)
+                alloc = VkMemoryAllocateInfo(
+                    sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    allocationSize=size,
+                    memoryTypeIndex=type_index,
+                )
+                memory = ctypes.c_void_p()
+                _check(
+                    lib.vkAllocateMemory(device, ctypes.byref(alloc), None, ctypes.byref(memory)),
+                    "vkAllocateMemory",
+                )
+                try:
+                    _check(lib.vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory")
+                    pool_info = VkCommandPoolCreateInfo(
+                        sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                        queueFamilyIndex=family,
+                    )
+                    pool = ctypes.c_void_p()
+                    _check(
+                        lib.vkCreateCommandPool(device, ctypes.byref(pool_info), None, ctypes.byref(pool)),
+                        "vkCreateCommandPool",
+                    )
+                    try:
+                        alloc_cmd = VkCommandBufferAllocateInfo(
+                            sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                            commandPool=pool,
+                            level=0,
+                            commandBufferCount=1,
+                        )
+                        command = ctypes.c_void_p()
+                        _check(
+                            lib.vkAllocateCommandBuffers(device, ctypes.byref(alloc_cmd), ctypes.byref(command)),
+                            "vkAllocateCommandBuffers",
+                        )
+                        begin = VkCommandBufferBeginInfo(sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+                        _check(lib.vkBeginCommandBuffer(command, ctypes.byref(begin)), "vkBeginCommandBuffer")
+                        lib.vkCmdFillBuffer(command, buffer, 0, BUFFER_BYTES, FILL)
+                        _check(lib.vkEndCommandBuffer(command), "vkEndCommandBuffer")
+                        submit = VkSubmitInfo(
+                            sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                            commandBufferCount=1,
+                            pCommandBuffers=ctypes.cast(ctypes.pointer(command), ctypes.c_void_p),
+                        )
+                        _check(lib.vkQueueSubmit(queue, 1, ctypes.byref(submit), None), "vkQueueSubmit")
+                        _check(lib.vkQueueWaitIdle(queue), "vkQueueWaitIdle")
+                        mapped = ctypes.c_void_p()
+                        _check(
+                            lib.vkMapMemory(device, memory, 0, BUFFER_BYTES, 0, ctypes.byref(mapped)),
+                            "vkMapMemory",
+                        )
+                        try:
+                            word = ctypes.cast(mapped, ctypes.POINTER(ctypes.c_uint32)).contents.value
+                        finally:
+                            lib.vkUnmapMemory(device, memory)
+                        lines.append(f"submit: vkCmdFillBuffer value=0x{word:08x} family={family}")
+                        if word != FILL:
+                            lines.append(f"submit: readback wanted 0x{FILL:08x}")
+                        else:
+                            lines.append("submit: ok")
+                    finally:
+                        lib.vkDestroyCommandPool(device, pool, None)
+                finally:
+                    lib.vkFreeMemory(device, memory, None)
+            finally:
+                lib.vkDestroyBuffer(device, buffer, None)
+        finally:
+            lib.vkDestroyDevice(device, None)
+    finally:
+        lib.vkDestroyInstance(instance, None)
+
+
+def wayland_line() -> str:
+    display_name = os.environ.get("WAYLAND_DISPLAY", "")
+    try:
+        lib = ctypes.CDLL("libwayland-client.so.0")
+    except OSError as exc:
+        return f"wayland: {exc} WAYLAND_DISPLAY={display_name or 'unset'}"
+    lib.wl_display_connect.restype = ctypes.c_void_p
+    lib.wl_display_connect.argtypes = [ctypes.c_char_p]
+    lib.wl_display_roundtrip.restype = ctypes.c_int
+    lib.wl_display_roundtrip.argtypes = [ctypes.c_void_p]
+    lib.wl_display_disconnect.restype = None
+    lib.wl_display_disconnect.argtypes = [ctypes.c_void_p]
+    display = lib.wl_display_connect(None)
+    if not display:
+        return f"wayland: connect failed WAYLAND_DISPLAY={display_name or 'unset'}"
+    try:
+        status = lib.wl_display_roundtrip(display)
+    finally:
+        lib.wl_display_disconnect(display)
+    return f"wayland: connected roundtrip={status} WAYLAND_DISPLAY={display_name or 'unset'}"
+
+
+def vulkaninfo_text() -> str:
+    binary = shutil.which("vulkaninfo")
+    if not binary:
+        return "vulkaninfo: absent"
+    # DISPLAY makes vulkaninfo open an X window and abort. The summary
+    # does not need one. WAYLAND_DISPLAY is left alone so a gamescope
+    # seat can still be named.
+    env = os.environ.copy()
+    env.pop("DISPLAY", None)
+    try:
+        proc = subprocess.run(
+            [binary, "--summary"],
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=20,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"vulkaninfo: {exc}"
+    body = (proc.stdout or "") + (proc.stderr or "")
+    if len(body) > 32768:
+        body = body[:32768]
+    return "vulkaninfo --summary\n" + body.rstrip()
+
+
+def prove() -> str:
+    lines = [
+        "rp6-turnip-proof",
+        f"uid={os.geteuid()} WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', 'unset')}",
+        wayland_line(),
+    ]
+    try:
+        vulkan_proof(lines)
+    except Exception as exc:
+        lines.append(f"vulkan: {type(exc).__name__}: {exc}")
+    lines.append(vulkaninfo_text())
+    return "\n".join(lines) + "\n"
+
+
+def hold() -> None:
+    while True:
+        time.sleep(30)
+
+
+def self_test() -> None:
+    blob = struct.pack("<IIIII", 0x00400000, 1, 0x5143, 0x43050A01, 1) + b"Turnip Adreno (TM) 740\0" + b"\0" * 400
+    api, vendor, device, name = parse_device_name(blob)
+    if name != "Turnip Adreno (TM) 740" or vendor != 0x5143 or api != 0x00400000:
+        raise SystemExit(f"properties parse drifted: {api:#x} {vendor:#x} {device:#x} {name}")
+    mem = struct.pack("<I", 2) + struct.pack("<II", 0x1, 0) + struct.pack("<II", 0x6, 1)
+    if _pick_memory(mem, 0x2) != 1:
+        raise SystemExit("memory picker missed host-visible coherent")
+    if ctypes.sizeof(VkBufferCreateInfo) != 56:
+        raise SystemExit(f"VkBufferCreateInfo is {ctypes.sizeof(VkBufferCreateInfo)}")
+    if ctypes.sizeof(VkSubmitInfo) != 72:
+        raise SystemExit(f"VkSubmitInfo is {ctypes.sizeof(VkSubmitInfo)}")
+    if LOG != Path("/run/rp6/session-vulkan.txt"):
+        raise SystemExit("vulkan log path drifted")
+    print("turnip-proof self-test ok", flush=True)
+
+
+def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        self_test()
+        return 0
+    try:
+        LOG.write_text("", encoding="utf-8")
+    except OSError:
+        pass
+    emit(prove())
+    if "--once" in sys.argv[1:]:
+        return 0
+    hold()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

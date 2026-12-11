@@ -489,6 +489,12 @@ DIAG_FILES = (
     "rc-status.txt",
     "firmware-list.txt",
     "firmware-copy.txt",
+    "remoteproc.txt",
+    "rc-log.txt",
+    "paths.txt",
+    "power-supply.txt",
+    "dmesg-late.txt",
+    "session-vulkan.txt",
 )
 INJECTED_NAMES = (
     "KEY_VOLUMEUP press",
@@ -618,6 +624,15 @@ def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str
         network = (boot / "network.txt").read_text(encoding="utf-8", errors="replace")
         if "wlan present:" not in network:
             die(f"slot {slot} network log has no wlan line")
+        late = (boot / "dmesg-late.txt").read_text(encoding="utf-8", errors="replace")
+        if late.startswith("dmesg-late: pending"):
+            die(f"slot {slot} has no post-session dmesg")
+        remote = (boot / "remoteproc.txt").read_text(encoding="utf-8", errors="replace")
+        if not remote.startswith("remoteproc"):
+            die(f"slot {slot} remoteproc log is {remote[:200]!r}")
+        vulkan = (boot / "session-vulkan.txt").read_text(encoding="utf-8", errors="replace")
+        if vulkan.startswith("session-vulkan: pending"):
+            die(f"slot {slot} never copied the vulkan proof log")
         total = 0
         for path in root.rglob("*"):
             if path.is_file():
