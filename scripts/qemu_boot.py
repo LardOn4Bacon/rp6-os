@@ -495,6 +495,9 @@ DIAG_FILES = (
     "power-supply.txt",
     "dmesg-late.txt",
     "session-vulkan.txt",
+    "disk.txt",
+    "tmp.txt",
+    "audio.txt",
 )
 INJECTED_NAMES = (
     "KEY_VOLUMEUP press",
@@ -633,6 +636,15 @@ def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str
         vulkan = (boot / "session-vulkan.txt").read_text(encoding="utf-8", errors="replace")
         if vulkan.startswith("session-vulkan: pending"):
             die(f"slot {slot} never copied the vulkan proof log")
+        disk = (boot / "disk.txt").read_text(encoding="utf-8", errors="replace")
+        if "df -h" not in disk or "df -i" not in disk or "dumpe2fs" not in disk:
+            die(f"slot {slot} disk log is missing df or dumpe2fs\n{disk[:500]}")
+        tmp_log = (boot / "tmp.txt").read_text(encoding="utf-8", errors="replace")
+        if "/tmp" not in tmp_log:
+            die(f"slot {slot} tmp log does not list /tmp\n{tmp_log[:300]}")
+        audio = (boot / "audio.txt").read_text(encoding="utf-8", errors="replace")
+        if "asound" not in audio or "audio dmesg" not in audio:
+            die(f"slot {slot} audio log drifted\n{audio[:300]}")
         total = 0
         for path in root.rglob("*"):
             if path.is_file():

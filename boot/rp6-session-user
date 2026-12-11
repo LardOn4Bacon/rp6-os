@@ -64,6 +64,36 @@ log() {
 	fi
 }
 
+# Rootfs free space and a stale X lock are why a second boot aborted
+# gamescope. Log both mounts before the compositor starts, and drop
+# locks left by a crashed Xwayland that this user owns.
+log_disk() {
+	log "RP6OS_SESSION_DF begin"
+	df -h / /tmp 2>&1 | while IFS= read -r line; do
+		log "RP6OS_SESSION_DF $line"
+	done
+}
+
+clear_stale_xlocks() {
+	gamer_id=$(id -u gamer 2>/dev/null || true)
+	for lock in /tmp/.X*-lock; do
+		if [ ! -e "$lock" ]; then
+			continue
+		fi
+		owner=$(stat -c '%U' "$lock" 2>/dev/null || true)
+		owner_id=$(stat -c '%u' "$lock" 2>/dev/null || true)
+		if [ "$owner" = "gamer" ] || { [ -n "$gamer_id" ] && [ "$owner_id" = "$gamer_id" ]; }; then
+			rm -f -- "$lock"
+			log "RP6OS_SESSION_XLOCK_REMOVED=$lock"
+		fi
+	done
+}
+
+prepare_gamescope() {
+	clear_stale_xlocks
+	log_disk
+}
+
 # rp6-diag copies session.log. The QEMU proof reads /dev/console, which
 # is the serial port on virt. The device path does not open it.
 run_logged() {
@@ -107,6 +137,7 @@ if [ "$qemu" -eq 1 ]; then
 	# Printed before gamescope initializes its backend. Lavapipe can
 	# select a device and still fail vkAllocateMemory for an exportable
 	# image, so this boot does not claim a finished composite.
+	prepare_gamescope
 	log "RP6OS_SESSION_LAUNCH"
 	log "RP6OS_SESSION_ARGV=gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui"
 	run_logged gamescope --backend headless -W 1280 -H 720 -- steam -gamepadui
@@ -137,6 +168,7 @@ hold_gamescope() {
 	reason="gamescope did not start"
 	while [ "$fail" -lt 3 ]; do
 		fail=$((fail + 1))
+		prepare_gamescope
 		log "RP6OS_SESSION_TRY=$fail"
 		mark=1
 		if [ -f "$session_log" ]; then
@@ -189,7 +221,9 @@ hold_gamescope() {
 		fi
 		log "RP6OS_SESSION_FAIL try=$fail $reason"
 	done
-	log "RP6OS_SESSION_FALLBACK $reason"
+	space=$(df -h / /tmp 2>&1 || true)
+	free_one=$(printf '%s\n' "$space" | tr '\n' ' ')
+	log "RP6OS_SESSION_FALLBACK $reason free=$free_one"
 	sqe=/lib/firmware/qcom/a740_sqe.fw
 	adsp=/lib/firmware/qcom/sm8550/retroidpocket/rp6/adsp.mbn
 	if [ -f "$sqe" ]; then
@@ -202,8 +236,8 @@ hold_gamescope() {
 	else
 		adsp_state=missing
 	fi
-	msg=$(printf '\n\nrp6-os: gamescope did not start.\n%s\nGPU firmware qcom/a740_sqe.fw: %s\nADSP firmware adsp.mbn: %s\nLogs: RP6-ESP/rp6os-logs (newest number) and /run/rp6/session-vulkan.txt.\nInternal storage was not written.\nThis screen is untested on device.\n' \
-		"$reason" "$sqe_state" "$adsp_state")
+	msg=$(printf '\n\nrp6-os: gamescope did not start.\n%s\nFree space (/ and /tmp):\n%s\nGPU firmware qcom/a740_sqe.fw: %s\nADSP firmware adsp.mbn: %s\nLogs: RP6-ESP/rp6os-logs (newest number) and /run/rp6/session-vulkan.txt.\nInternal storage was not written.\nThis screen is untested on device.\n' \
+		"$reason" "$space" "$sqe_state" "$adsp_state")
 	if [ -w "$session_log" ]; then
 		printf '%s\n' "$msg" >>"$session_log"
 	fi

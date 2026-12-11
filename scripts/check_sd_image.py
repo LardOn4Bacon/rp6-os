@@ -456,6 +456,8 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
             die(f"{slot_name} is missing {LICENSE_DIR}/{name}")
     if "sync" not in fstab or "flush" not in fstab:
         die(f"{slot_name} fstab does not mount the ESP with sync,flush")
+    if "tmpfs /tmp tmpfs mode=1777,nosuid,nodev,size=1g 0 0" not in fstab.splitlines():
+        die(f"{slot_name} fstab does not mount /tmp on tmpfs")
     pythons = list((slot / "usr" / "bin").glob("python3*"))
     if not pythons:
         die(f"{slot_name} has no python3 for rp6-diag")

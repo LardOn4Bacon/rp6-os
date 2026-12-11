@@ -17,15 +17,18 @@ The 590d1d1 card logged "no ufshcd firmware partition" on a machine
 whose dmesg showed ufshcd disks sda through sdf. That build matched
 the SCSI disk driver, which is sd, so it never read PARTNAME.
 
-Split Qualcomm firmware (stem.mdt plus stem.bNN) is reassembled into
-stem.mbn on the SD card. The UFS mount stays read-only; the squash
-writes only under /lib/firmware.
+Split Qualcomm firmware (stem.mdt plus stem.bNN) is read from the
+read-only UFS mount into memory and squashed to stem.mbn. Only that
+mbn is written under /lib/firmware. A later boot that already has a
+non-zero adsp.mbn and adsp_dtb.mbn does not mount UFS again. A copy
+error unlinks the partial .tmp and still tries to load qcom_q6v5_pas.
 
 QEMU virt has no ufshcd disk. The service logs that and exits 0.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shutil
@@ -322,25 +325,172 @@ def _on_term(_signum: int, _frame: object) -> None:
     raise SystemExit(0)
 
 
+def error_note(label: str, exc: BaseException) -> str:
+    """One status line. OSError includes the errno name, so ENOSPC is visible."""
+    if isinstance(exc, OSError) and exc.errno is not None:
+        name = errno.errorcode.get(exc.errno, str(exc.errno))
+        return f"{label}: {name} {exc}"
+    return f"{label}: {exc}"
+
+
+def unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        return
+
+
+def nonzero_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def ufs_harvest_needed(dest: Path) -> bool:
+    """False once both ADSP MBNs are on the root and non-empty.
+
+    A second boot must not mount UFS or copy the split parts again.
+    """
+    return not (nonzero_file(dest / "adsp.mbn") and nonzero_file(dest / "adsp_dtb.mbn"))
+
+
+def split_file_stem(name: str) -> str | None:
+    """Stem when `name` is stem.mdt or stem.bNN. MBNs are not split files."""
+    for stem in SPLIT_STEMS:
+        if name == f"{stem}.mdt":
+            return stem
+        if _part_index(stem, name) is not None:
+            return stem
+    return None
+
+
+def cleanup_stale(dest: Path) -> list[str]:
+    """Drop partial writes, and split files whose MBN is already in place.
+
+    Boot 1 used to leave both the ~35 MiB splits and the squashed MBN.
+    The splits are what filled the root. A .tmp is always removed.
+    A split file is removed only when its stem.mbn exists and is non-zero,
+    so a failed squash can still be retried from the parts.
+    """
+    notes: list[str] = []
+    if not dest.is_dir():
+        return ["cleanup: no firmware directory"]
+    try:
+        entries = sorted(dest.iterdir())
+    except OSError as exc:
+        return [error_note("cleanup", exc)]
+    removed = False
+    for path in entries:
+        name = path.name
+        try:
+            if not path.is_file():
+                continue
+        except OSError as exc:
+            notes.append(error_note(name, exc))
+            continue
+        drop = name.endswith(".tmp")
+        if not drop:
+            stem = split_file_stem(name)
+            drop = stem is not None and nonzero_file(dest / f"{stem}.mbn")
+        if not drop:
+            continue
+        try:
+            path.unlink()
+        except OSError as exc:
+            notes.append(error_note(name, exc))
+            continue
+        notes.append(f"removed {name}")
+        removed = True
+    if not removed and not notes:
+        notes.append("cleanup: nothing stale")
+    return notes
+
+
+def atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Write `dest` via dest.tmp and rename. A failed write deletes the tmp."""
+    if len(data) <= 0 or len(data) > MAX_SQUASH:
+        raise PilError(f"{dest.name}: size {len(data)} refused")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except OSError:
+        unlink_quiet(tmp)
+        raise
+
+
+def read_bounded(path: Path) -> bytes:
+    """Read one firmware part into memory. The UFS file is not copied."""
+    size = path.stat().st_size
+    if size <= 0 or size > MAX_BLOB:
+        raise PilError(f"{path.name}: size {size} refused")
+    data = path.read_bytes()
+    if len(data) != size:
+        raise PilError(f"{path.name}: short read")
+    return data
+
+
 def copy_file(src: Path, dest: Path, mount: Path) -> str:
     try:
         size = src.stat().st_size
     except OSError as exc:
-        return f"{src.name}: {exc}"
+        return error_note(src.name, exc)
     if size <= 0 or size > MAX_BLOB:
         return f"{src.name}: size {size} refused"
     try:
         rel = src.relative_to(mount).as_posix()
     except ValueError:
         rel = src.name
-    dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".tmp")
-    shutil.copyfile(src, tmp)
-    os.replace(tmp, dest)
-    return f"{dest.relative_to(Path('/lib/firmware'))} from={rel} bytes={size}"
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+    except OSError as exc:
+        unlink_quiet(tmp)
+        return error_note(dest.name, exc)
+    try:
+        label = dest.relative_to(Path("/lib/firmware")).as_posix()
+    except ValueError:
+        label = dest.name
+    return f"{label} from={rel} bytes={size}"
 
 
-def harvest(tree: Path, notes: list[str]) -> None:
+def squash_mounted(by_name: dict[str, Path], dest: Path, notes: list[str]) -> None:
+    """Squash split parts from a read-only tree. Write only stem.mbn."""
+    for stem in SPLIT_STEMS:
+        mbn = dest / f"{stem}.mbn"
+        if nonzero_file(mbn):
+            notes.append(f"{stem}.mbn present, squash skipped")
+            continue
+        header = by_name.get(stem + ".mdt")
+        if header is None:
+            notes.append(f"{stem}.mdt absent")
+            continue
+        parts: dict[int, bytes] = {}
+        try:
+            mdt_bytes = read_bounded(header)
+            for name, src in sorted(by_name.items()):
+                index = _part_index(stem, name)
+                if index is None:
+                    continue
+                parts[index] = read_bounded(src)
+            image = squash_pil(mdt_bytes, parts)
+            atomic_write_bytes(mbn, image)
+        except (PilError, OSError) as exc:
+            notes.append(error_note(f"{stem}.mbn", exc))
+            continue
+        notes.append(f"{stem}.mbn squashed bytes={len(image)} parts={len(parts)} stored=mbn-only")
+
+
+def harvest(tree: Path, notes: list[str], dest: Path = DEST_ROOT) -> None:
+    """Copy whole files and squash splits in memory.
+
+    stem.mdt and stem.bNN stay on the read-only mount. They are not
+    written under `dest`.
+    """
     wanted = list(COPY_AS)
     for stem in SPLIT_STEMS:
         wanted.append(stem + ".mdt")
@@ -350,7 +500,7 @@ def harvest(tree: Path, notes: list[str]) -> None:
         if expr:
             expr.append("-o")
         expr.extend(["-name", name])
-    proc = run_timeout(["find", str(tree), "(", *expr, ")", "-print"], 20)
+    proc = run_timeout(["find", str(tree), "-type", "f", "(", *expr, ")", "-print"], 20)
     by_name: dict[str, Path] = {}
     for raw in (proc.stdout or "").splitlines():
         path = Path(raw.strip())
@@ -360,15 +510,12 @@ def harvest(tree: Path, notes: list[str]) -> None:
         src = by_name.get(name)
         if src is None:
             continue
-        notes.append(copy_file(src, DEST_ROOT / dest_name, tree))
-    for stem in SPLIT_STEMS:
-        header = by_name.get(stem + ".mdt")
-        if header is None:
+        target = dest / dest_name
+        if nonzero_file(target):
+            notes.append(f"{dest_name} present, copy skipped")
             continue
-        notes.append(copy_file(header, DEST_ROOT / header.name, tree))
-        for name, src in sorted(by_name.items()):
-            if name.startswith(stem + ".b"):
-                notes.append(copy_file(src, DEST_ROOT / name, tree))
+        notes.append(copy_file(src, target, tree))
+    squash_mounted(by_name, dest, notes)
 
 
 # Qualcomm MDT hash segments are marked in the top byte of p_flags.
@@ -559,7 +706,7 @@ def squash_harvested(dest: Path, notes: list[str]) -> None:
     for stem in SPLIT_STEMS:
         mbn = dest / f"{stem}.mbn"
         mdt_path = dest / f"{stem}.mdt"
-        if mbn.is_file():
+        if nonzero_file(mbn):
             notes.append(f"{stem}.mbn present, squash skipped")
             continue
         if not mdt_path.is_file():
@@ -583,15 +730,9 @@ def squash_harvested(dest: Path, notes: list[str]) -> None:
                 notes.append(f"{path.name}: {exc}")
         try:
             image = squash_pil(mdt_path.read_bytes(), parts)
-        except PilError as exc:
-            notes.append(f"{stem}.mbn squash failed: {exc}")
-            continue
-        tmp = dest / f"{stem}.mbn.tmp"
-        try:
-            tmp.write_bytes(image)
-            os.replace(tmp, mbn)
-        except OSError as exc:
-            notes.append(f"{stem}.mbn: {exc}")
+            atomic_write_bytes(mbn, image)
+        except (PilError, OSError) as exc:
+            notes.append(error_note(f"{stem}.mbn", exc))
             continue
         notes.append(f"{stem}.mbn squashed bytes={len(image)} parts={len(parts)}")
 
@@ -723,16 +864,38 @@ def main_copy() -> int:
     signal.signal(signal.SIGINT, _on_term)
     deadline = time.monotonic() + DEADLINE_SECONDS
     lines = ["mounts are read-only"]
-    if qemu_virt():
-        lines.append("qemu virt: no internal UFS")
-        write_status("\n".join(lines))
-        return 0
-    lines.extend(copy_from_ufs(deadline))
-    # Squash and modprobe are local. The mount deadline must not skip
-    # them: that is what left remoteproc unbound on the device.
-    squash_harvested(DEST_ROOT, lines)
-    lines.extend(kick_adsp())
-    write_status("\n".join(lines))
+    virt = False
+    try:
+        virt = qemu_virt()
+        if virt:
+            lines.append("qemu virt: no internal UFS")
+            return 0
+        # Free the splits and partial files a previous boot left behind
+        # before deciding whether UFS has to be mounted again.
+        lines.extend(cleanup_stale(DEST_ROOT))
+        if not ufs_harvest_needed(DEST_ROOT):
+            lines.append("adsp.mbn and adsp_dtb.mbn present, UFS harvest skipped")
+            return 0
+        lines.extend(copy_from_ufs(deadline))
+        # Parts already on the root, from an older image that stored the
+        # splits, can still be squashed. The mount deadline must not skip
+        # this: that is what left remoteproc unbound on the device.
+        squash_harvested(DEST_ROOT, lines)
+        lines.extend(cleanup_stale(DEST_ROOT))
+    except Exception as exc:
+        lines.append(error_note("copy", exc))
+    finally:
+        # A copy error must not skip the module. qcom_q6v5_pas can load
+        # from an adsp.mbn that a previous boot already wrote.
+        if not virt:
+            try:
+                lines.extend(kick_adsp())
+            except Exception as exc:
+                lines.append(error_note("kick_adsp", exc))
+        try:
+            write_status("\n".join(lines))
+        except OSError as exc:
+            console("RP6OS_FIRMWARE " + error_note("status", exc)[:180])
     return 0
 
 
@@ -902,6 +1065,13 @@ def self_test() -> None:
     finally:
         shutil.rmtree(base)
     _self_test_squash()
+    _self_test_memory_squash()
+    main_body = Path(__file__).read_text(encoding="utf-8").split("def main_copy", 1)[1].split("\ndef ", 1)[0]
+    finally_body = main_body.split("finally:", 1)[-1]
+    if "finally:" not in main_body or "kick_adsp()" not in finally_body:
+        raise SystemExit("kick_adsp is not in main_copy's finally block")
+    if "ufs_harvest_needed" not in main_body or "cleanup_stale" not in main_body:
+        raise SystemExit("main_copy does not skip or clean a finished harvest")
     print("self-test ok", flush=True)
 
 
@@ -1040,7 +1210,7 @@ def _self_test_squash() -> None:
             raise SystemExit(f"harvest squash missed adsp.mbn\n{notes}")
         if (dest / "adsp_dtb.mbn").is_file():
             raise SystemExit("squash wrote adsp_dtb.mbn without its segments")
-        if not any("adsp_dtb.mbn squash failed" in line for line in notes):
+        if not any(line.startswith("adsp_dtb.mbn:") for line in notes):
             raise SystemExit(f"missing adsp_dtb parts were silent\n{notes}")
         (dest / "cdsp.mbn").write_bytes(b"keep")
         (dest / "cdsp.mdt").write_bytes(mdt)
@@ -1050,6 +1220,107 @@ def _self_test_squash() -> None:
             raise SystemExit("squash replaced an existing mbn")
         if not any("cdsp.mbn present, squash skipped" in line for line in notes):
             raise SystemExit(f"existing mbn was not skipped\n{notes}")
+    finally:
+        shutil.rmtree(base)
+
+
+def _self_test_memory_squash() -> None:
+    """Splits are squashed from the mount. The dest receives only MBNs."""
+    image, mdt, parts = _split_image(32)
+    base = Path(tempfile.mkdtemp(prefix="rp6-memsquash-"))
+    try:
+        tree = base / "ufs" / "vendor" / "firmware"
+        tree.mkdir(parents=True)
+        (tree / "adsp.mdt").write_bytes(mdt)
+        (tree / "adsp.b02").write_bytes(parts[2])
+        (tree / "adsp.b04").write_bytes(parts[4])
+        (tree / "adsp_dtb.mdt").write_bytes(mdt)
+        (tree / "adsp_dtb.b02").write_bytes(parts[2])
+        (tree / "adsp_dtb.b04").write_bytes(parts[4])
+        (tree / "aw883xx_acf.bin").write_bytes(b"amp-cal")
+        (tree / "cdsp.mbn").write_bytes(image)
+        dest = base / "dest"
+        dest.mkdir()
+        (dest / "adsp.mbn").write_bytes(b"")
+        (dest / "adsp.mdt").write_bytes(b"old-split")
+        (dest / "adsp.b02").write_bytes(b"old-part")
+        (dest / "adsp.b02.tmp").write_bytes(b"partial")
+        (dest / "cdsp.mdt").write_bytes(b"cdsp-split")
+        (dest / "cdsp.b01").write_bytes(b"cdsp-part")
+        (dest / "orphan.tmp").write_bytes(b"tmp")
+        notes = cleanup_stale(dest)
+        if (dest / "adsp.b02.tmp").exists() or (dest / "orphan.tmp").exists():
+            raise SystemExit(f"tmp files survived cleanup\n{notes}")
+        if not (dest / "adsp.mdt").is_file() or not (dest / "cdsp.mdt").is_file():
+            raise SystemExit(f"cleanup removed splits that had no mbn\n{notes}")
+        if not ufs_harvest_needed(dest):
+            raise SystemExit("zero-byte adsp.mbn skipped the harvest")
+        (dest / "adsp.mbn").write_bytes(b"ready-adsp")
+        (dest / "adsp_dtb.mbn").write_bytes(b"ready-dtb")
+        (dest / "adsp.mdt").write_bytes(b"stale-mdt")
+        (dest / "adsp.b02").write_bytes(b"stale-b02")
+        (dest / "adsp_dtb.mdt").write_bytes(b"stale-dtb-mdt")
+        (dest / "adsp.mbn.tmp").write_bytes(b"stale-tmp")
+        notes = cleanup_stale(dest)
+        for name in ("adsp.mdt", "adsp.b02", "adsp_dtb.mdt", "adsp.mbn.tmp"):
+            if (dest / name).exists():
+                raise SystemExit(f"cleanup left {name}\n{notes}")
+        if (dest / "cdsp.mdt").read_bytes() != b"cdsp-split":
+            raise SystemExit("cleanup removed cdsp splits before cdsp.mbn existed")
+        if (dest / "adsp.mbn").read_bytes() != b"ready-adsp":
+            raise SystemExit("cleanup removed the mbn")
+        if ufs_harvest_needed(dest):
+            raise SystemExit("present adsp mbn pair still wanted a UFS harvest")
+        (dest / "adsp.mbn").unlink()
+        (dest / "adsp_dtb.mbn").unlink()
+        if not ufs_harvest_needed(dest):
+            raise SystemExit("missing adsp mbn pair skipped harvest")
+        notes = []
+        harvest(tree, notes, dest)
+        names = sorted(path.name for path in dest.iterdir())
+        for banned in (
+            "adsp.mdt",
+            "adsp.b02",
+            "adsp.b04",
+            "adsp_dtb.mdt",
+            "adsp_dtb.b02",
+            "adsp_dtb.b04",
+        ):
+            if banned in names:
+                raise SystemExit(f"harvest wrote split file {banned}\n{names}\n{notes}")
+        if (dest / "adsp.mbn").read_bytes() != image:
+            raise SystemExit(f"in-memory adsp squash mismatch\n{notes}")
+        if (dest / "adsp_dtb.mbn").read_bytes() != image:
+            raise SystemExit(f"in-memory adsp_dtb squash mismatch\n{notes}")
+        if (dest / "aw883xx_acf.bin").read_bytes() != b"amp-cal":
+            raise SystemExit("whole-file copy missed aw883xx_acf.bin")
+        if (dest / "cdsp.mbn").read_bytes() != image:
+            raise SystemExit("whole-file copy missed cdsp.mbn")
+        if not any("stored=mbn-only" in line for line in notes):
+            raise SystemExit(f"in-memory squash was not recorded\n{notes}")
+        notes = cleanup_stale(dest)
+        if (dest / "cdsp.mdt").exists() or (dest / "cdsp.b01").exists():
+            raise SystemExit(f"cleanup left cdsp splits after cdsp.mbn\n{notes}")
+        (dest / "adsp.mbn").write_bytes(b"keep-me")
+        notes = []
+        harvest(tree, notes, dest)
+        if (dest / "adsp.mbn").read_bytes() != b"keep-me":
+            raise SystemExit(f"harvest replaced a present mbn\n{notes}")
+        if not any("adsp.mbn present, squash skipped" in line for line in notes):
+            raise SystemExit(f"present mbn was not skipped\n{notes}")
+        written = [path.name for path in dest.iterdir() if path.name.startswith("adsp.")]
+        if any(name.endswith(".tmp") or name.endswith(".mdt") or ".b" in name for name in written):
+            raise SystemExit(f"second harvest wrote splits: {written}")
+        blocked = dest / "blocked.mbn"
+        blocked.mkdir()
+        note = copy_file(tree / "cdsp.mbn", blocked, tree)
+        if "EISDIR" not in note and "ENOTDIR" not in note:
+            raise SystemExit(f"copy onto a directory was not an error: {note}")
+        if (dest / "blocked.mbn.tmp").exists():
+            raise SystemExit("partial tmp survived a failed copy")
+        enospc = error_note("adsp.b02", OSError(errno.ENOSPC, "No space left on device"))
+        if not enospc.startswith("adsp.b02: ENOSPC"):
+            raise SystemExit(f"ENOSPC was not recorded: {enospc}")
     finally:
         shutil.rmtree(base)
 

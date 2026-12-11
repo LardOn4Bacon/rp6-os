@@ -781,6 +781,93 @@ def log_openrc(root: Path, boot: Path, previous: dict[str, str]) -> dict[str, st
     return current
 
 
+AUDIO_NEEDLES = ("aw8", "apm", "sound", "sc8280xp", "mi2s")
+EXT4_SUMMARY_KEYS = (
+    "Block count:",
+    "Reserved block count:",
+    "Free blocks:",
+    "Block size:",
+    "Inode count:",
+    "Free inodes:",
+)
+
+
+def root_block_device() -> str:
+    try:
+        text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == "/":
+            return fields[0]
+    return ""
+
+
+def ext4_summary_lines(text: str) -> str:
+    """Free and reserved blocks from dumpe2fs -h. Other lines are dropped."""
+    chosen = [line for line in text.splitlines() if line.startswith(EXT4_SUMMARY_KEYS)]
+    if not chosen:
+        return ""
+    return "\n".join(chosen) + "\n"
+
+
+def dumpe2fs_summary() -> str:
+    """Reserved and free blocks on the mounted root.
+
+    statvfs f_bavail hides the reserved-block count. dumpe2fs -h is the
+    place that count is written down. A missing tool is recorded; the
+    boot log must still be written.
+    """
+    device = root_block_device()
+    if not device:
+        return "dumpe2fs: root device unknown\n"
+    if shutil.which("dumpe2fs") is None:
+        return f"dumpe2fs: absent device={device}\n"
+    text = command_output(["dumpe2fs", "-h", device])
+    summary = ext4_summary_lines(text)
+    if summary:
+        return f"device={device}\n" + summary
+    clipped = text if len(text) < 2000 else text[:2000]
+    return f"device={device}\n" + clipped
+
+
+def disk_text() -> str:
+    return (
+        "df -h\n"
+        + command_output(["df", "-h"])
+        + "df -i\n"
+        + command_output(["df", "-i"])
+        + "dumpe2fs\n"
+        + dumpe2fs_summary()
+    )
+
+
+def tmp_text() -> str:
+    return command_output(["ls", "-la", "/tmp", "/tmp/.X11-unix"])
+
+
+def audio_dmesg_lines(dmesg: str) -> str:
+    lines = [raw for raw in dmesg.splitlines() if any(needle in raw.casefold() for needle in AUDIO_NEEDLES)]
+    if not lines:
+        return "audio-dmesg: none\n"
+    return "\n".join(lines[-400:]) + "\n"
+
+
+def audio_text(dmesg: str) -> str:
+    path = Path("/proc/asound/cards")
+    if path.is_file():
+        try:
+            cards = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            cards = f"/proc/asound/cards: {exc}\n"
+    else:
+        cards = "/proc/asound/cards: absent\n"
+    if cards and not cards.endswith("\n"):
+        cards += "\n"
+    return "asound cards\n" + cards + "audio dmesg\n" + audio_dmesg_lines(dmesg)
+
+
 def hardware_snapshot(root: Path, boot: Path, slot: str) -> None:
     dmesg = dmesg_text()
     write_text(root, boot / "dmesg.txt", dmesg)
@@ -805,6 +892,9 @@ def hardware_snapshot(root: Path, boot: Path, slot: str) -> None:
     )
     write_text(root, boot / "rfkill.txt", sysfs_lines(Path("/sys/class/rfkill"), ("name", "type", "state", "hard", "soft")))
     write_text(root, boot / "network.txt", network_text())
+    write_text(root, boot / "disk.txt", disk_text())
+    write_text(root, boot / "tmp.txt", tmp_text())
+    write_text(root, boot / "audio.txt", audio_text(dmesg))
     append_battery(root, boot, "boot")
     write_text(root, boot / "firmware-list.txt", firmware_list_text())
     write_text(root, boot / "firmware-copy.txt", firmware_copy_text())
@@ -867,6 +957,9 @@ def flush_session(root: Path, boot: Path, tag: str) -> None:
     dmesg = dmesg_text()
     write_text(root, boot / "dmesg-late.txt", dmesg)
     write_text(root, boot / "firmware.txt", firmware_text(dmesg))
+    write_text(root, boot / "disk.txt", disk_text())
+    write_text(root, boot / "tmp.txt", tmp_text())
+    write_text(root, boot / "audio.txt", audio_text(dmesg))
     os.sync()
 
 
@@ -1354,6 +1447,47 @@ def self_test() -> None:
         dumped.append(f"{entry.name}: {entry.read_text(encoding='utf-8').strip()}")
     if dumped != ["capacity: 40", "status: Discharging", "type: Battery"]:
         raise SystemExit(f"power_supply dump drifted: {dumped}")
+    sample = (
+        "Filesystem volume name:   rp6-root-a\n"
+        "Block count:              1000\n"
+        "Reserved block count:     0\n"
+        "Free blocks:              400\n"
+        "Block size:               4096\n"
+        "Inode count:              256\n"
+        "Free inodes:              200\n"
+        "Filesystem features:      has_journal\n"
+    )
+    summary = ext4_summary_lines(sample)
+    for needle in ("Free blocks:", "Reserved block count:", "Block count:"):
+        if needle not in summary:
+            raise SystemExit(f"ext4 summary missing {needle}\n{summary}")
+    if "Filesystem features" in summary or "Filesystem volume name" in summary:
+        raise SystemExit(f"ext4 summary kept an extra line\n{summary}")
+    dmesg = "\n".join(
+        [
+            "msm_dpu ae01000.display-controller: bound",
+            "aw883xx 9-0034: probe ok",
+            "sc8280xp-snd sound: ASoC: driver name",
+            "qcom-apm: clock",
+            "mi2s: bit clock",
+            "unrelated thermal trip",
+        ]
+    )
+    audio = audio_dmesg_lines(dmesg)
+    for needle in ("aw883xx", "sc8280xp", "qcom-apm", "mi2s"):
+        if needle not in audio:
+            raise SystemExit(f"audio dmesg missing {needle}\n{audio}")
+    if "thermal trip" in audio or "display-controller" in audio:
+        raise SystemExit(f"audio dmesg kept an unrelated line\n{audio}")
+    disk = disk_text()
+    if not disk.startswith("df -h\n") or "\ndf -i\n" not in disk or "\ndumpe2fs\n" not in disk:
+        raise SystemExit(f"disk log drifted\n{disk[:500]}")
+    listing = tmp_text()
+    if "/tmp" not in listing:
+        raise SystemExit(f"tmp listing drifted\n{listing[:300]}")
+    cards = audio_text("aw883xx probe\n")
+    if not cards.startswith("asound cards\n") or "audio dmesg\n" not in cards or "aw883xx probe" not in cards:
+        raise SystemExit(f"audio log drifted\n{cards[:300]}")
     print("self-test ok", flush=True)
 
 

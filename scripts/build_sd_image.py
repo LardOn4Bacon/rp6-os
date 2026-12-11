@@ -398,11 +398,27 @@ def install_ready_service(root: Path) -> None:
     link.symlink_to("/etc/init.d/rp6-ready")
 
 
+# 256 MiB on top of the 15% slack, per root slot. The 1d3616ab image
+# was 3.8 GiB (root_used_bytes 1422993159, root_mib 1689). Adding 128
+# MiB to each of the two slots grows that image by 256 MiB, to about
+# 4.1 GiB. The unpacked root and the zstd artifact sit beside it, and
+# the ubuntu-24.04-arm runner still has several GiB free.
+ROOT_HEADROOM = 256 * 1024 * 1024
+# statvfs f_bavail, not f_bfree. f_bavail excludes the blocks ext4
+# reserves for root. mkfs.ext4 -m 0 sets that reserve to zero, so this
+# gate is the space a later firmware harvest can actually fill.
+ROOT_FREE_GATE = 160 * 1024 * 1024
+# Xwayland's lock and socket must not depend on free space in the
+# root filesystem. size= is a cap, not a preallocation.
+TMP_FSTAB = "tmpfs /tmp tmpfs mode=1777,nosuid,nodev,size=1g 0 0"
+
+
 def fstab_text(root_partuuid: str, layout: dict[str, str]) -> str:
     rows = [
         f"PARTUUID={root_partuuid}  /  ext4  defaults  0  1",
         f"PARTUUID={mbr_partuuid(layout, 1)}  /boot/efi  vfat  defaults,sync,flush,umask=0077,nofail  0  2",
         f"PARTUUID={mbr_partuuid(layout, 4)}  /var/lib/rp6/data  ext4  defaults,nofail  0  2",
+        TMP_FSTAB,
         "",
     ]
     return "\n".join(rows)
@@ -488,9 +504,10 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
         die("stage root still contains grub-mkimage")
 
     used = du_bytes(root)
-    # 15% plus 128 MiB. The previous 30% plus 384 MiB, with the ebuild
-    # tree still in the root, made the image larger than the runner disk.
-    root_bytes = int(used * 1.15) + 128 * 1024 * 1024
+    # 15% plus ROOT_HEADROOM. The previous 30% plus 384 MiB, with the
+    # ebuild tree still in the root, made the image larger than the
+    # runner disk. See ROOT_HEADROOM for the 1d3616ab size check.
+    root_bytes = int(used * 1.15) + ROOT_HEADROOM
     root_bytes += (1024 * 1024) - (root_bytes % (1024 * 1024))
     root_mib = root_bytes // (1024 * 1024)
     root_sectors = mib_to_sectors(root_mib)
@@ -601,8 +618,10 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
             marker.write_text(slot + "\n", encoding="utf-8")
             marker.chmod(0o644)
         for dest in (slot_a, slot_b):
-            if free_bytes(dest) < 64 * 1024 * 1024:
-                die(f"{dest.name} has under 64 MiB free after the copy")
+            # f_bavail excludes ext4 reserved blocks. -m 0 means that
+            # reserve is empty, so this is writable free space.
+            if free_bytes(dest) < ROOT_FREE_GATE:
+                die(f"{dest.name} has under 160 MiB free after the copy")
         entry_a, entry_b = stock_entries(layout)
         entry_text = {
             entry_a["filename"]: render_entry(entry_a),
@@ -947,6 +966,12 @@ def self_test() -> None:
     fstab = fstab_text(mbr_partuuid(layout, 2), layout)
     if "sync,flush" not in fstab:
         die("fstab does not mount the ESP synchronously")
+    if TMP_FSTAB not in fstab.splitlines():
+        die("fstab does not put /tmp on tmpfs")
+    if ROOT_HEADROOM != 256 * 1024 * 1024 or ROOT_FREE_GATE != 160 * 1024 * 1024:
+        die("rootfs headroom or free-space gate drifted")
+    if "f_bavail" not in free_bytes.__code__.co_names:
+        die("free-space gate no longer uses f_bavail")
     proc = subprocess.run([sys.executable, str(REPO / "boot" / "rp6-diag"), "--self-test"], check=False)
     if proc.returncode != 0:
         die("rp6-diag self-test failed")
