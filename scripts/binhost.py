@@ -39,6 +39,7 @@ ENV_KEYS = (
     "MESA_USE",
     "SMALL_ATOM",
     "MESA_ATOM",
+    "DBUS_ATOM",
     "ELOGIND_ATOM",
     "PAMBASE_ATOM",
     "GAMESCOPE_ATOM",
@@ -106,6 +107,7 @@ def atoms(pins: dict[str, str]) -> list[str]:
     return [
         pins["SMALL_ATOM"],
         pins["MESA_ATOM"],
+        pins["DBUS_ATOM"],
         pins["ELOGIND_ATOM"],
         pins["PAMBASE_ATOM"],
         pins["GAMESCOPE_ATOM"],
@@ -1060,6 +1062,8 @@ def self_test() -> None:
     assert "-llvm" in pins["MESA_USE"].split()
     assert pins["SMALL_ATOM"] == "=sys-apps/pciutils-3.15.0"
     assert pins["MESA_ATOM"] == "=media-libs/mesa-26.2.7"
+    assert pins["DBUS_ATOM"] == "sys-apps/dbus"
+    assert pins["DBUS_ATOM"] in atoms(pins)
     assert pins["ELOGIND_ATOM"] == "sys-auth/elogind"
     assert pins["PAMBASE_ATOM"] == "sys-auth/pambase"
     assert pins["GAMESCOPE_ATOM"] == "=gui-wm/gamescope-3.17.1"

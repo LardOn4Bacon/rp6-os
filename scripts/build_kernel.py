@@ -91,6 +91,16 @@ CONTRACT = {
     "CONFIG_SQUASHFS_ZLIB": "y",
     "CONFIG_SQUASHFS_LZ4": "y",
     "CONFIG_SQUASHFS_XZ": "y",
+    "CONFIG_REMOTEPROC": "y",
+    "CONFIG_QCOM_SMEM": "y",
+    "CONFIG_QCOM_AOSS_QMP": "y",
+    "CONFIG_QCOM_SYSMON": "m",
+    "CONFIG_QCOM_APR": "m",
+    "CONFIG_RPMSG_QCOM_GLINK_SMEM": "m",
+    "CONFIG_RPMSG_QCOM_SMD": "y",
+    "CONFIG_QCOM_PMIC_GLINK": "m",
+    "CONFIG_BATTERY_QCOM_BATTMGR": "m",
+    "CONFIG_QCOM_Q6V5_PAS": "m",
     "CONFIG_INPUT_EVDEV": "y",
     "CONFIG_INPUT_UINPUT": "y",
     "CONFIG_INPUT_JOYSTICK": "y",
@@ -136,6 +146,8 @@ MODULE_NAMES = (
     "ath12k.ko",
     "hci_uart.ko",
     "edt-ft5x06.ko",
+    "qcom_q6v5_pas.ko",
+    "qcom_battmgr.ko",
 )
 DTB_NEEDLES = (
     b"retroidpocket,rp6-panel",
@@ -710,6 +722,18 @@ def self_test() -> None:
         die("fragment enables LMH, which sm8550.dtsi does not describe")
     if "CONFIG_EROFS_FS=y" not in fragment:
         die("fragment does not build erofs in")
+    for pinned in (
+        "CONFIG_QCOM_Q6V5_PAS=m",
+        "CONFIG_QCOM_APR=m",
+        "CONFIG_RPMSG_QCOM_GLINK_SMEM=m",
+        "CONFIG_QCOM_PMIC_GLINK=m",
+        "CONFIG_BATTERY_QCOM_BATTMGR=m",
+        "CONFIG_QCOM_SYSMON=m",
+    ):
+        if pinned not in fragment:
+            die(f"fragment does not pin {pinned}")
+    if "qcom_q6v5_pas.ko" not in MODULE_NAMES or "qcom_battmgr.ko" not in MODULE_NAMES:
+        die("kernel build does not assert qcom_q6v5_pas.ko and qcom_battmgr.ko")
     kernel_workflow = (REPO / ".github" / "workflows" / "kernel.yml").read_text(encoding="utf-8")
     if 'branches: [main, "cursor/**"]' not in kernel_workflow:
         die("kernel workflow does not run on cursor branches")

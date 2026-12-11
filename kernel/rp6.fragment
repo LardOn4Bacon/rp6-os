@@ -143,4 +143,20 @@ CONFIG_SQUASHFS_ZLIB=y
 CONFIG_SQUASHFS_LZ4=y
 CONFIG_SQUASHFS_XZ=y
 
+# ADSP and CDSP remoteproc. qcom_q6v5_pas stays a module: udev is
+# blacklisted until rp6-firmware has the signed blobs on the SD card
+# and modprobes it. arm64 defconfig already enables this chain; the
+# pins stop a later defconfig from dropping PAS, glink, the APR/GPR
+# bus, or the PMIC GLINK battery manager.
+CONFIG_REMOTEPROC=y
+CONFIG_QCOM_SMEM=y
+CONFIG_QCOM_AOSS_QMP=y
+CONFIG_QCOM_SYSMON=m
+CONFIG_QCOM_APR=m
+CONFIG_RPMSG_QCOM_GLINK_SMEM=m
+CONFIG_RPMSG_QCOM_SMD=y
+CONFIG_QCOM_PMIC_GLINK=m
+CONFIG_BATTERY_QCOM_BATTMGR=m
+CONFIG_QCOM_Q6V5_PAS=m
+
 # Binhost CFLAGS are not applied here. The kernel build uses its own flags.

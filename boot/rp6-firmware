@@ -17,6 +17,10 @@ The 590d1d1 card logged "no ufshcd firmware partition" on a machine
 whose dmesg showed ufshcd disks sda through sdf. That build matched
 the SCSI disk driver, which is sd, so it never read PARTNAME.
 
+Split Qualcomm firmware (stem.mdt plus stem.bNN) is reassembled into
+stem.mbn on the SD card. The UFS mount stays read-only; the squash
+writes only under /lib/firmware.
+
 QEMU virt has no ufshcd disk. The service logs that and exits 0.
 """
 
@@ -367,39 +371,295 @@ def harvest(tree: Path, notes: list[str]) -> None:
                 notes.append(copy_file(src, DEST_ROOT / name, tree))
 
 
-def kick_adsp() -> str:
-    blob = DEST_ROOT / "adsp.mbn"
-    if not blob.is_file():
-        return "adsp.mbn absent, remoteproc not bound"
-    run_timeout(["modprobe", "qcom_q6v5_pas"], 15)
-    driver = Path("/sys/bus/platform/drivers/qcom-q6v5-pas")
-    if not driver.is_dir():
-        return "qcom-q6v5-pas absent after modprobe"
-    notes: list[str] = []
-    devices = Path("/sys/bus/platform/devices")
-    if not devices.is_dir():
-        return "no platform devices"
-    for dev in sorted(devices.iterdir()):
-        compat = ""
-        compat_path = dev / "of_node" / "compatible"
+# Qualcomm MDT hash segments are marked in the top byte of p_flags.
+# (p_flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH. The kernel's
+# mdt_loader and pil-squasher both use that test. Split images pack the
+# hash bytes in the MDT at offset phdr[0].p_filesz and put every other
+# segment's bytes in <stem>.bNN, where NN is the program-header index.
+ELF_MAGIC = b"\x7fELF"
+QCOM_MDT_TYPE_MASK = 7 << 24
+QCOM_MDT_TYPE_HASH = 2 << 24
+MAX_SQUASH = 96 * 1024 * 1024
+
+
+class PilError(Exception):
+    pass
+
+
+class Phdr:
+    def __init__(
+        self,
+        index: int,
+        p_type: int,
+        p_flags: int,
+        p_offset: int,
+        p_filesz: int,
+        p_memsz: int,
+    ) -> None:
+        self.index = index
+        self.p_type = p_type
+        self.p_flags = p_flags
+        self.p_offset = p_offset
+        self.p_filesz = p_filesz
+        self.p_memsz = p_memsz
+
+
+def _u16(blob: bytes, offset: int) -> int:
+    return int.from_bytes(blob[offset : offset + 2], "little")
+
+
+def _u32(blob: bytes, offset: int) -> int:
+    return int.from_bytes(blob[offset : offset + 4], "little")
+
+
+def _u64(blob: bytes, offset: int) -> int:
+    return int.from_bytes(blob[offset : offset + 8], "little")
+
+
+def parse_phdrs(blob: bytes) -> list[Phdr]:
+    """Program headers of a little-endian ELF32 or ELF64 image."""
+    if len(blob) < 52 or blob[:4] != ELF_MAGIC:
+        raise PilError("not an ELF")
+    if blob[5] != 1:
+        raise PilError("ELF is not little-endian")
+    kind = blob[4]
+    if kind == 1:
+        e_phoff = _u32(blob, 28)
+        e_phentsize = _u16(blob, 42)
+        e_phnum = _u16(blob, 44)
+        if e_phentsize < 32:
+            raise PilError(f"ELF32 phentsize {e_phentsize}")
+    elif kind == 2:
+        if len(blob) < 64:
+            raise PilError("ELF64 header truncated")
+        e_phoff = _u64(blob, 32)
+        e_phentsize = _u16(blob, 54)
+        e_phnum = _u16(blob, 56)
+        if e_phentsize < 56:
+            raise PilError(f"ELF64 phentsize {e_phentsize}")
+    else:
+        raise PilError(f"ELF class {kind}")
+    if e_phnum > 512:
+        raise PilError(f"too many program headers ({e_phnum})")
+    table_end = e_phoff + e_phnum * e_phentsize
+    if table_end > len(blob):
+        raise PilError("program headers extend past the MDT")
+    phdrs: list[Phdr] = []
+    for index in range(e_phnum):
+        off = e_phoff + index * e_phentsize
+        if kind == 1:
+            phdrs.append(
+                Phdr(
+                    index,
+                    _u32(blob, off),
+                    _u32(blob, off + 24),
+                    _u32(blob, off + 4),
+                    _u32(blob, off + 16),
+                    _u32(blob, off + 20),
+                )
+            )
+        else:
+            phdrs.append(
+                Phdr(
+                    index,
+                    _u32(blob, off),
+                    _u32(blob, off + 4),
+                    _u64(blob, off + 8),
+                    _u64(blob, off + 32),
+                    _u64(blob, off + 40),
+                )
+            )
+    return phdrs
+
+
+def elf_is_split(blob: bytes, phdrs: list[Phdr]) -> bool:
+    """True when a segment's file bytes are not inside this image.
+
+    Same test as qcom_mdt_bins_are_split: a p_offset/p_filesz pair that
+    extends past the file means the bytes live in a .bNN part.
+    """
+    for ph in phdrs:
+        if ph.p_filesz and ph.p_offset + ph.p_filesz > len(blob):
+            return True
+    return False
+
+
+def squash_pil(mdt: bytes, parts: dict[int, bytes]) -> bytes:
+    """Merge an MDT plus .bNN parts into one ELF whose PHDRs are in-file.
+
+    Hash segments are read from the MDT at a cursor that starts at
+    phdr[0].p_filesz, which is where pil-squasher and qcom_mdt_read_metadata
+    find them. Every other segment comes from parts[index] (the .bNN file
+    numbered by program-header index) or from the MDT when the range
+    already fits. The bytes are stored at the program header's p_offset,
+    so the kernel treats the result as a non-split MBN.
+    """
+    phdrs = parse_phdrs(mdt)
+    if not phdrs:
+        raise PilError("ELF has no program headers")
+    if not elf_is_split(mdt, phdrs):
+        return mdt
+    hashoffset = phdrs[0].p_filesz
+    extent = phdrs[0].p_filesz
+    for ph in phdrs:
+        end = ph.p_offset + ph.p_filesz
+        if end > extent:
+            extent = end
+    if extent <= 0 or extent > MAX_SQUASH:
+        raise PilError(f"squashed image size {extent} refused")
+    out = bytearray(extent)
+    header = min(len(mdt), phdrs[0].p_filesz, extent)
+    out[:header] = mdt[:header]
+    for ph in phdrs:
+        if not ph.p_filesz:
+            continue
+        if (ph.p_flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH:
+            end = hashoffset + ph.p_filesz
+            if end <= len(mdt):
+                blob = mdt[hashoffset:end]
+                hashoffset = end
+            elif ph.index in parts and len(parts[ph.index]) >= ph.p_filesz:
+                blob = parts[ph.index][: ph.p_filesz]
+            else:
+                raise PilError(f"hash segment {ph.index} is not in the MDT")
+        elif ph.index in parts:
+            raw = parts[ph.index]
+            if len(raw) < ph.p_filesz:
+                raise PilError(
+                    f"segment {ph.index} is {len(raw)} bytes, program header wants {ph.p_filesz}"
+                )
+            blob = raw[: ph.p_filesz]
+        elif ph.p_offset + ph.p_filesz <= len(mdt):
+            blob = mdt[ph.p_offset : ph.p_offset + ph.p_filesz]
+        else:
+            raise PilError(f"segment {ph.index} missing .b{ph.index:02d}")
+        start = ph.p_offset
+        end = start + ph.p_filesz
+        if end > len(out):
+            raise PilError(f"segment {ph.index} extends past the image")
+        out[start:end] = blob
+    return bytes(out)
+
+
+def _part_index(stem: str, name: str) -> int | None:
+    prefix = stem + ".b"
+    if not name.startswith(prefix):
+        return None
+    number = name[len(prefix) :]
+    if not number.isdigit():
+        return None
+    return int(number)
+
+
+def squash_harvested(dest: Path, notes: list[str]) -> None:
+    """Write <stem>.mbn next to a harvested <stem>.mdt when the MBN is absent."""
+    if not dest.is_dir():
+        notes.append("squash: no firmware directory")
+        return
+    for stem in SPLIT_STEMS:
+        mbn = dest / f"{stem}.mbn"
+        mdt_path = dest / f"{stem}.mdt"
+        if mbn.is_file():
+            notes.append(f"{stem}.mbn present, squash skipped")
+            continue
+        if not mdt_path.is_file():
+            notes.append(f"{stem}.mdt absent")
+            continue
+        parts: dict[int, bytes] = {}
         try:
-            compat = compat_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            compat = ""
-        if "adsp" not in compat.casefold():
+            names = sorted(dest.iterdir())
+        except OSError as exc:
+            notes.append(f"{stem}: {exc}")
             continue
-        if (driver / dev.name).exists():
-            notes.append(f"{dev.name} already bound")
+        for path in names:
+            index = _part_index(stem, path.name)
+            if index is None:
+                continue
+            try:
+                if not path.is_file():
+                    continue
+                parts[index] = path.read_bytes()
+            except OSError as exc:
+                notes.append(f"{path.name}: {exc}")
+        try:
+            image = squash_pil(mdt_path.read_bytes(), parts)
+        except PilError as exc:
+            notes.append(f"{stem}.mbn squash failed: {exc}")
             continue
-        if not re.fullmatch(r"[A-Za-z0-9._:-]+", dev.name):
-            notes.append(f"skip odd name {dev.name!r}")
+        tmp = dest / f"{stem}.mbn.tmp"
+        try:
+            tmp.write_bytes(image)
+            os.replace(tmp, mbn)
+        except OSError as exc:
+            notes.append(f"{stem}.mbn: {exc}")
             continue
-        proc = run_timeout(
-            ["sh", "-c", f"printf %s {dev.name} > /sys/bus/platform/drivers/qcom-q6v5-pas/bind"],
-            20,
+        notes.append(f"{stem}.mbn squashed bytes={len(image)} parts={len(parts)}")
+
+
+def kick_adsp() -> list[str]:
+    """Load qcom_q6v5_pas and start offline remoteprocs.
+
+    The boot runlevel blacklists the module so udev cannot probe before
+    the signed blobs are on the SD card. This runs only after the squash.
+    It does not mount or write internal UFS.
+    """
+    notes: list[str] = []
+    for name in ("adsp.mbn", "adsp_dtb.mbn"):
+        path = DEST_ROOT / name
+        notes.append(f"{name}={'present' if path.is_file() else 'absent'}")
+    proc = run_timeout(["modprobe", "qcom_q6v5_pas"], 15)
+    detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
+    notes.append(f"modprobe qcom_q6v5_pas rc={proc.returncode} {detail[:180]}".rstrip())
+    remote = Path("/sys/class/remoteproc")
+    if not remote.is_dir():
+        notes.append("remoteproc class absent")
+    else:
+        nodes = sorted(
+            path for path in remote.iterdir() if re.fullmatch(r"remoteproc[0-9]+", path.name)
         )
-        notes.append(f"bind {dev.name} rc={proc.returncode}")
-    return "; ".join(notes) or "no adsp platform device"
+        if not nodes:
+            notes.append("remoteproc: none")
+        for node in nodes:
+            name = _read_small(node / "name") or "-"
+            firmware = _read_small(node / "firmware") or "-"
+            state = _read_small(node / "state") or "-"
+            notes.append(f"{node.name} name={name} firmware={firmware} state={state}")
+            if state != "offline":
+                continue
+            proc = run_timeout(
+                [
+                    "sh",
+                    "-c",
+                    f"printf %s start > /sys/class/remoteproc/{node.name}/state",
+                ],
+                20,
+            )
+            new_state = _read_small(node / "state") or "-"
+            notes.append(f"{node.name} start rc={proc.returncode} state={new_state}")
+    batt_notes: list[str] = []
+    for driver_name in ("qcom-battmgr", "qcom_battmgr"):
+        driver = Path("/sys/bus/platform/drivers") / driver_name
+        if not driver.is_dir():
+            continue
+        bound = [
+            path.name
+            for path in sorted(driver.iterdir())
+            if path.name not in {"bind", "unbind", "uevent", "module"}
+        ]
+        batt_notes.append(f"{driver_name} bound={','.join(bound) if bound else 'none'}")
+    module = Path("/sys/module/qcom_battmgr")
+    if module.is_dir():
+        batt_notes.append("qcom_battmgr module=present")
+    if not batt_notes:
+        batt_notes.append("qcom-battmgr absent")
+    notes.extend(batt_notes)
+    supplies = Path("/sys/class/power_supply")
+    if not supplies.is_dir():
+        notes.append("power_supply absent")
+    else:
+        names = sorted(path.name for path in supplies.iterdir())
+        notes.append("power_supply=" + (",".join(names) if names else "none"))
+    return notes
 
 
 def copy_from_ufs(
@@ -468,10 +728,10 @@ def main_copy() -> int:
         write_status("\n".join(lines))
         return 0
     lines.extend(copy_from_ufs(deadline))
-    if time.monotonic() <= deadline:
-        lines.append(kick_adsp())
-    else:
-        lines.append("deadline before remoteproc bind")
+    # Squash and modprobe are local. The mount deadline must not skip
+    # them: that is what left remoteproc unbound on the device.
+    squash_harvested(DEST_ROOT, lines)
+    lines.extend(kick_adsp())
     write_status("\n".join(lines))
     return 0
 
@@ -641,7 +901,157 @@ def self_test() -> None:
             raise SystemExit(f"partition log names a non-ufshcd disk\n{log}")
     finally:
         shutil.rmtree(base)
+    _self_test_squash()
     print("self-test ok", flush=True)
+
+
+def _elf32(phoff: int, phnum: int) -> bytes:
+    blob = bytearray(52)
+    blob[0:4] = ELF_MAGIC
+    blob[4] = 1
+    blob[5] = 1
+    blob[6] = 1
+    blob[16:18] = (2).to_bytes(2, "little")
+    blob[18:20] = (183).to_bytes(2, "little")
+    blob[20:24] = (1).to_bytes(4, "little")
+    blob[28:32] = phoff.to_bytes(4, "little")
+    blob[40:42] = (52).to_bytes(2, "little")
+    blob[42:44] = (32).to_bytes(2, "little")
+    blob[44:46] = phnum.to_bytes(2, "little")
+    return bytes(blob)
+
+
+def _elf64(phoff: int, phnum: int) -> bytes:
+    blob = bytearray(64)
+    blob[0:4] = ELF_MAGIC
+    blob[4] = 2
+    blob[5] = 1
+    blob[6] = 1
+    blob[16:18] = (2).to_bytes(2, "little")
+    blob[18:20] = (183).to_bytes(2, "little")
+    blob[20:24] = (1).to_bytes(4, "little")
+    blob[32:40] = phoff.to_bytes(8, "little")
+    blob[52:54] = (64).to_bytes(2, "little")
+    blob[54:56] = (56).to_bytes(2, "little")
+    blob[56:58] = phnum.to_bytes(2, "little")
+    return bytes(blob)
+
+
+def _phdr32(p_type: int, p_offset: int, p_filesz: int, p_memsz: int, p_flags: int) -> bytes:
+    blob = bytearray(32)
+    blob[0:4] = p_type.to_bytes(4, "little")
+    blob[4:8] = p_offset.to_bytes(4, "little")
+    blob[16:20] = p_filesz.to_bytes(4, "little")
+    blob[20:24] = p_memsz.to_bytes(4, "little")
+    blob[24:28] = p_flags.to_bytes(4, "little")
+    blob[28:32] = (4096).to_bytes(4, "little")
+    return bytes(blob)
+
+
+def _phdr64(p_type: int, p_offset: int, p_filesz: int, p_memsz: int, p_flags: int) -> bytes:
+    blob = bytearray(56)
+    blob[0:4] = p_type.to_bytes(4, "little")
+    blob[4:8] = p_flags.to_bytes(4, "little")
+    blob[8:16] = p_offset.to_bytes(8, "little")
+    blob[32:40] = p_filesz.to_bytes(8, "little")
+    blob[40:48] = p_memsz.to_bytes(8, "little")
+    blob[48:56] = (4096).to_bytes(8, "little")
+    return bytes(blob)
+
+
+def _split_image(kind: int) -> tuple[bytes, bytes, dict[int, bytes]]:
+    """A full MBN, the split MDT, and the .bNN parts keyed by PHDR index.
+
+    The hash segment's p_offset is not the offset where the MDT packs
+    those bytes. Squash has to put them back at p_offset.
+    """
+    phnum = 5
+    if kind == 32:
+        header_size = 52 + phnum * 32
+        header = _elf32(52, phnum)
+        phdr = _phdr32
+    else:
+        header_size = 64 + phnum * 56
+        header = _elf64(64, phnum)
+        phdr = _phdr64
+    specs = [
+        (0, 0, header_size, header_size, 0),
+        (0, 512, 16, 16, QCOM_MDT_TYPE_HASH),
+        (1, 4096, 8, 8, 5),
+        (1, 8192, 0, 32, 6),
+        (1, 12288, 4, 4, 6),
+    ]
+    table = b"".join(phdr(*spec) for spec in specs)
+    if len(header) + len(table) != header_size:
+        raise SystemExit(f"ELF{kind} header size drifted")
+    image = bytearray(12288 + 4)
+    image[: len(header)] = header
+    image[len(header) : header_size] = table
+    image[512:528] = b"HASHHASHHASHHASH"
+    image[4096:4104] = b"SEGMENT2"
+    image[12288:12292] = b"TAIL"
+    # phdr 0's file bytes are the header that was just written.
+    mdt = bytes(image[:header_size]) + bytes(image[512:528])
+    parts = {2: bytes(image[4096:4104]), 4: bytes(image[12288:12292])}
+    return bytes(image), mdt, parts
+
+
+def _self_test_squash() -> None:
+    for kind in (32, 64):
+        image, mdt, parts = _split_image(kind)
+        phdrs = parse_phdrs(mdt)
+        if len(phdrs) != 5:
+            raise SystemExit(f"ELF{kind} parsed {len(phdrs)} headers")
+        if not elf_is_split(mdt, phdrs):
+            raise SystemExit(f"ELF{kind} split MDT was treated as a whole MBN")
+        if elf_is_split(image, parse_phdrs(image)):
+            raise SystemExit(f"ELF{kind} whole MBN was treated as split")
+        squashed = squash_pil(mdt, parts)
+        if squashed != image:
+            raise SystemExit(f"ELF{kind} squash did not restore PHDR bytes")
+        if squash_pil(image, {}) != image:
+            raise SystemExit(f"ELF{kind} whole image was rewritten")
+        try:
+            squash_pil(mdt, {4: parts[4]})
+        except PilError:
+            pass
+        else:
+            raise SystemExit(f"ELF{kind} squash accepted a missing segment")
+        parsed = parse_phdrs(squashed)
+        for ph in parsed:
+            if not ph.p_filesz:
+                continue
+            got = squashed[ph.p_offset : ph.p_offset + ph.p_filesz]
+            want = image[ph.p_offset : ph.p_offset + ph.p_filesz]
+            if got != want:
+                raise SystemExit(f"ELF{kind} segment {ph.index} mismatch")
+    image, mdt, parts = _split_image(32)
+    base = Path(tempfile.mkdtemp(prefix="rp6-squash-"))
+    try:
+        dest = base / "fw"
+        dest.mkdir()
+        (dest / "adsp.mdt").write_bytes(mdt)
+        (dest / "adsp.b02").write_bytes(parts[2])
+        (dest / "adsp.b04").write_bytes(parts[4])
+        (dest / "adsp_dtb.mdt").write_bytes(mdt)
+        notes: list[str] = []
+        squash_harvested(dest, notes)
+        if (dest / "adsp.mbn").read_bytes() != image:
+            raise SystemExit(f"harvest squash missed adsp.mbn\n{notes}")
+        if (dest / "adsp_dtb.mbn").is_file():
+            raise SystemExit("squash wrote adsp_dtb.mbn without its segments")
+        if not any("adsp_dtb.mbn squash failed" in line for line in notes):
+            raise SystemExit(f"missing adsp_dtb parts were silent\n{notes}")
+        (dest / "cdsp.mbn").write_bytes(b"keep")
+        (dest / "cdsp.mdt").write_bytes(mdt)
+        notes = []
+        squash_harvested(dest, notes)
+        if (dest / "cdsp.mbn").read_bytes() != b"keep":
+            raise SystemExit("squash replaced an existing mbn")
+        if not any("cdsp.mbn present, squash skipped" in line for line in notes):
+            raise SystemExit(f"existing mbn was not skipped\n{notes}")
+    finally:
+        shutil.rmtree(base)
 
 
 def main() -> int:

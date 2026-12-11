@@ -926,8 +926,12 @@ def self_test() -> None:
         die("inputs.env provenance was dropped")
     shutil.rmtree(sample)
     session = (REPO / "boot" / "rp6-session-user").read_text(encoding="utf-8")
-    if "gamescope -e -- steam -gamepadui" not in session or "--backend headless" not in session:
+    if "-e -- steam -gamepadui" not in session or "--backend headless" not in session:
         die("session command drifted")
+    if "--force-orientation right" not in session or "rp6-turnip-proof" not in session:
+        die("offline gamescope proof drifted")
+    if "need dbus elogind" not in (REPO / "boot" / "rp6-session.initd").read_text(encoding="utf-8"):
+        die("session service does not need dbus and elogind")
     if "fastboot" in (REPO / "boot" / "rp6-session.initd").read_text(encoding="utf-8").casefold():
         die("session service names fastboot")
     diag_init = (REPO / "boot" / "rp6-diag.initd").read_text(encoding="utf-8")
@@ -949,6 +953,12 @@ def self_test() -> None:
     proc = subprocess.run([sys.executable, str(REPO / "boot" / "rp6-firmware"), "--self-test"], check=False)
     if proc.returncode != 0:
         die("rp6-firmware self-test failed")
+    proc = subprocess.run([sys.executable, str(REPO / "boot" / "rp6-turnip-proof"), "--self-test"], check=False)
+    if proc.returncode != 0:
+        die("turnip proof self-test failed")
+    proc = subprocess.run([sys.executable, str(REPO / "scripts" / "session_install.py"), "--self-test"], check=False)
+    if proc.returncode != 0:
+        die("session_install self-test failed")
     proc = subprocess.run([sys.executable, str(REPO / "scripts" / "install_firmware.py"), "--self-test"], check=False)
     if proc.returncode != 0:
         die("install_firmware self-test failed")

@@ -10,7 +10,12 @@
 # gamescope 3.17.1 (src/main.cpp) documents:
 #   -e, --steam                 enable Steam integration
 #   --backend headless          no window, no DRM output
-# The device command is: gamescope -e -- steam -gamepadui
+#   -W/-H                       output width/height
+#   -w/-h                       nested (client) width/height
+#   --force-orientation right   rotate the internal display 270 degrees
+# The device command, once Steam is installed, is gamescope with the
+# 1080x1920 panel rotated to a 1920x1080 nested surface, then
+# `steam -gamepadui`. Offline, the same compositor runs rp6-turnip-proof.
 # Steam's -gamepadui is the current Big Picture / Deck UI flag.
 # QEMU virt (compatible linux,dummy-virt) uses --backend headless and
 # does not download Steam. The service prints RP6OS_SESSION_LAUNCH
@@ -31,7 +36,9 @@ description="Autologin gamer on tty1 into gamescope"
 depend() {
 	after local
 	before rp6-ready
-	use elogind dbus
+	# Hard dependency. `use` let this start while dbus was down, and
+	# elogind then exited with "Failed to connect to system bus".
+	need dbus elogind
 }
 
 start() {
@@ -39,21 +46,23 @@ start() {
 	# the stage image that has no gamescope yet.
 	mkdir -p /run/rp6
 	chmod 755 /run/rp6
-	touch /run/rp6/session.log
-	chmod 666 /run/rp6/session.log
+	touch /run/rp6/session.log /run/rp6/session-vulkan.txt
+	chmod 666 /run/rp6/session.log /run/rp6/session-vulkan.txt
 	printf 'session-start\n' >>/run/rp6/session.log
 	: >/run/rp6/session.started
 	if [ ! -x /usr/bin/gamescope ]; then
-		printf 'RP6OS_SESSION_DEFERRED reason=no-gamescope\n' >>/run/rp6/session.log
-		printf 'RP6OS_SESSION_DEFERRED reason=no-gamescope\n' >/dev/console
+		printf 'RP6OS_SESSION_DEFERRED reason=no-gamescope\n' | tee -a /run/rp6/session.log >/dev/console
 		return 0
 	fi
-	printf 'RP6OS_SESSION_START\n' >/dev/console
-	# elogind can wait on a seat. Cap it so a missing GPU does not
-	# freeze the default runlevel before the session script's own
-	# fallback. timeout is coreutils, already in the stage.
-	if [ -x /etc/init.d/elogind ]; then
-		timeout 20 rc-service elogind start || printf 'RP6OS_ELOGIND_TIMEOUT\n' >/dev/console
+	printf 'RP6OS_SESSION_START\n' | tee -a /run/rp6/session.log >/dev/console
+	# `need` already required these. Repeat the start so a daemon that
+	# exited is printed here and in rc.log instead of only failing the
+	# user script later. timeout is coreutils, already in the stage.
+	if ! timeout 20 rc-service dbus start; then
+		printf 'RP6OS_DBUS_FAIL\n' | tee -a /run/rp6/session.log >/dev/console
+	fi
+	if ! timeout 20 rc-service elogind start; then
+		printf 'RP6OS_ELOGIND_TIMEOUT\n' | tee -a /run/rp6/session.log >/dev/console
 	fi
 	# QEMU virt's serial console is ttyAMA0. tty1 exists and is a char
 	# device, but -display none gives agetty nothing to log in on.

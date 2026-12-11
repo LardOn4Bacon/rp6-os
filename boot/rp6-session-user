@@ -3,19 +3,34 @@
 # elogind's PAM module has had a chance to set XDG_RUNTIME_DIR and XDG_SEAT.
 #
 # Device, Steam present:
-#   gamescope -e -- steam -gamepadui
-# gamescope 3.17.1 src/main.cpp: -e / --steam is "enable Steam integration".
-# steam -gamepadui is Steam's Big Picture UI (the Deck UI). Same flags as
-# Valve's gamescope headless examples in 2025-2026.
+#   gamescope <panel flags> -e -- steam -gamepadui
+# gamescope 3.17.1 src/main.cpp:
+#   -e / --steam                 enable Steam integration
+#   -W / --output-width          output width  (panel, 1080)
+#   -H / --output-height         output height (panel, 1920)
+#   -w / --nested-width          client width  (landscape, 1920)
+#   -h / --nested-height         client height (landscape, 1080)
+#   --force-orientation right    GAMESCOPE_PANEL_ORIENTATION_270
+#   --force-composition-rotation rotate in the compositor
+# The board describes this panel with rotation = <270>. gamescope's
+# "right" is that same 270-degree turn, so a 1920x1080 client is
+# landscape on the 1080x1920 DSI-1 panel.
+# steam -gamepadui is Steam's Big Picture UI (the Deck UI).
 #
-# Device, Steam absent: the bootstrap, which downloads Valve's arm64 client.
-# It does not start gamescope. The next login finds the client and enters
-# Big Picture.
+# Device, Steam absent or offline: still launch gamescope. The nested
+# client is rp6-turnip-proof, which submits a Vulkan buffer on Turnip
+# and records the renderer. A DNS failure in the Steam bootstrap must
+# not skip the compositor.
 #
-# QEMU virt: gamescope --backend headless for a few seconds. No Steam download.
-# The ICD is lavapipe from a test-only Mesa. Turnip is not installed in
-# that root. VK_DRIVER_FILES hides every other ICD. The device image does
-# not install lavapipe.
+# QEMU virt: gamescope --backend headless for a few seconds. No Steam
+# download. The ICD is lavapipe from a test-only Mesa. Turnip is not
+# installed in that root. VK_DRIVER_FILES hides every other ICD. The
+# device image does not install lavapipe.
+#
+# gamer cannot open /dev/console (mode 600) on the device. Writing it
+# prints "Permission denied" on tty1. The device path logs to
+# /run/rp6/session.log and stderr. /dev/console is the QEMU serial
+# proof and is used only when the devicetree is linux,dummy-virt.
 
 set -u
 
@@ -23,34 +38,49 @@ set -u
 # tty1 execs this script and does not source /etc/profile.
 export SDL_GAMECONTROLLERCONFIG_FILE=/usr/share/rp6-os/gamecontrollerdb.txt
 
-console=/dev/console
-log() {
-	if ! printf '%s\n' "$1" >"$console" 2>/dev/null; then
-		printf '%s\n' "$1" >&2
-	fi
-}
-
-log "RP6OS_SESSION_USER=$(id -un)"
-log "RP6OS_SESSION_SEAT=${XDG_SEAT:-none}"
-log "RP6OS_SESSION_RUNTIME=${XDG_RUNTIME_DIR:-none}"
-
-# rp6-diag copies this file onto the FAT partition. tee keeps the
-# serial console, which is what the QEMU session proof reads.
-run_logged() {
-	mkdir -p /run/rp6 2>/dev/null || true
-	touch /run/rp6/session.log 2>/dev/null || true
-	if [ -w "$console" ]; then
-		"$@" 2>&1 | tee -a /run/rp6/session.log >"$console"
-		return $?
-	fi
-	"$@" >>/run/rp6/session.log 2>&1
-}
+session_log=/run/rp6/session.log
+mkdir -p /run/rp6 2>/dev/null || true
+if [ ! -e "$session_log" ]; then
+	: >"$session_log" 2>/dev/null || true
+fi
 
 qemu=0
 compat=/sys/firmware/devicetree/base/compatible
 if [ -r "$compat" ] && tr '\0' '\n' <"$compat" | grep -a -qx 'linux,dummy-virt'; then
 	qemu=1
 fi
+
+# gamescope 3.17.1 flags for the portrait DSI panel, checked against
+# src/main.cpp --help text. Output is the panel mode. Nested is landscape.
+GS_PANEL="--prefer-output DSI-1 -W 1080 -H 1920 -w 1920 -h 1080 -r 120 --force-orientation right --force-composition-rotation"
+
+log() {
+	printf '%s\n' "$1" >&2
+	if [ -w "$session_log" ]; then
+		printf '%s\n' "$1" >>"$session_log"
+	fi
+	if [ "$qemu" -eq 1 ] && [ -w /dev/console ]; then
+		printf '%s\n' "$1" >/dev/console
+	fi
+}
+
+# rp6-diag copies session.log. The QEMU proof reads /dev/console, which
+# is the serial port on virt. The device path does not open it.
+run_logged() {
+	if [ "$qemu" -eq 1 ] && [ -w /dev/console ] && [ -w "$session_log" ]; then
+		"$@" 2>&1 | tee -a "$session_log" >/dev/console
+		return $?
+	fi
+	if [ -w "$session_log" ]; then
+		"$@" >>"$session_log" 2>&1
+		return $?
+	fi
+	"$@"
+}
+
+log "RP6OS_SESSION_USER=$(id -un)"
+log "RP6OS_SESSION_SEAT=${XDG_SEAT:-none}"
+log "RP6OS_SESSION_RUNTIME=${XDG_RUNTIME_DIR:-none}"
 
 if [ "$qemu" -eq 1 ]; then
 	icd=""
@@ -85,84 +115,121 @@ fi
 
 steam_root=${HOME}/.local/share/Steam
 if [ ! -f "$steam_root/.rp6-steam-ready" ]; then
+	# A dead resolver used to run the bootstrap to its urlopen timeout
+	# and then exit before gamescope. Probe the Steam host first. A
+	# miss still starts the compositor. A hit may download the client;
+	# that download is allowed to finish.
 	log "RP6OS_SESSION_BOOTSTRAP"
-	run_logged /usr/libexec/rp6-steam-bootstrap
-	exit $?
+	if ! timeout 8 python3 -c 'import socket; socket.create_connection(("client-update.fastly.steamstatic.com", 443), 5)' >/dev/null 2>&1; then
+		log "RP6OS_SESSION_OFFLINE"
+	elif ! run_logged /usr/libexec/rp6-steam-bootstrap; then
+		log "RP6OS_SESSION_BOOTSTRAP_FAIL"
+	fi
 fi
-
-export PATH="${HOME}/.local/bin:${PATH}"
 
 # gamescope is the session and is supposed to keep running. A missing
 # GPU makes it exit at once or sit inside Vulkan init. Three tries,
 # each capped at 90s unless a DRM/Vulkan sign of life shows up. After
 # that, stay on tty1 with a text explanation. Do not exit: agetty would
 # return and the message would leave the panel.
-fail=0
-reason="gamescope did not start"
-while [ "$fail" -lt 3 ]; do
-	fail=$((fail + 1))
-	log "RP6OS_SESSION_TRY=$fail"
-	: >/run/rp6/session.log
-	gamescope -e -- steam -gamepadui >>/run/rp6/session.log 2>&1 &
-	pid=$!
-	ready=0
-	tick=0
-	while [ "$tick" -lt 90 ]; do
-		if ! kill -0 "$pid" 2>/dev/null; then
+hold_gamescope() {
+	fail=0
+	reason="gamescope did not start"
+	while [ "$fail" -lt 3 ]; do
+		fail=$((fail + 1))
+		log "RP6OS_SESSION_TRY=$fail"
+		mark=1
+		if [ -f "$session_log" ]; then
+			mark=$(wc -c <"$session_log")
+			mark=$((mark + 1))
+		fi
+		if [ -w "$session_log" ]; then
+			"$@" >>"$session_log" 2>&1 &
+		else
+			"$@" &
+		fi
+		pid=$!
+		ready=0
+		tick=0
+		while [ "$tick" -lt 90 ]; do
+			if ! kill -0 "$pid" 2>/dev/null; then
+				wait "$pid"
+				status=$?
+				reason="gamescope exited status=$status"
+				break
+			fi
+			# A banner that includes the word gamescope is not enough: the
+			# process can print that and then block in Vulkan. The Wayland
+			# socket, or a physical-device line, means init got past that.
+			if tail -c +"$mark" "$session_log" 2>/dev/null | grep -a -F -q "selecting physical device"; then
+				ready=1
+				break
+			fi
+			if [ -n "${XDG_RUNTIME_DIR:-}" ] && ls "$XDG_RUNTIME_DIR"/wayland-* >/dev/null 2>&1; then
+				ready=1
+				break
+			fi
+			sleep 1
+			tick=$((tick + 1))
+		done
+		if [ "$ready" -eq 1 ]; then
+			log "RP6OS_SESSION_HOLD pid=$pid"
 			wait "$pid"
 			status=$?
-			reason="gamescope exited status=$status"
-			break
+			reason="gamescope exited after start status=$status"
+			log "RP6OS_SESSION_FAIL try=$fail $reason"
+			continue
 		fi
-		# A banner that includes the word gamescope is not enough: the
-		# process can print that and then block in Vulkan. The Wayland
-		# socket, or a physical-device line, means init got past that.
-		if grep -a -F -q "selecting physical device" /run/rp6/session.log 2>/dev/null; then
-			ready=1
-			break
+		if kill -0 "$pid" 2>/dev/null; then
+			reason="gamescope still running after 90s with no display"
+			kill "$pid" 2>/dev/null || true
+			sleep 1
+			kill -9 "$pid" 2>/dev/null || true
+			wait "$pid" 2>/dev/null || true
 		fi
-		if [ -n "${XDG_RUNTIME_DIR:-}" ] && ls "$XDG_RUNTIME_DIR"/wayland-* >/dev/null 2>&1; then
-			ready=1
-			break
-		fi
-		sleep 1
-		tick=$((tick + 1))
-	done
-	if [ "$ready" -eq 1 ]; then
-		log "RP6OS_SESSION_HOLD pid=$pid"
-		wait "$pid"
-		status=$?
-		reason="gamescope exited after start status=$status"
 		log "RP6OS_SESSION_FAIL try=$fail $reason"
-		continue
+	done
+	log "RP6OS_SESSION_FALLBACK $reason"
+	sqe=/lib/firmware/qcom/a740_sqe.fw
+	adsp=/lib/firmware/qcom/sm8550/retroidpocket/rp6/adsp.mbn
+	if [ -f "$sqe" ]; then
+		sqe_state=present
+	else
+		sqe_state=missing
 	fi
-	if kill -0 "$pid" 2>/dev/null; then
-		reason="gamescope still running after 90s with no display"
-		kill "$pid" 2>/dev/null || true
-		sleep 1
-		kill -9 "$pid" 2>/dev/null || true
-		wait "$pid" 2>/dev/null || true
+	if [ -f "$adsp" ]; then
+		adsp_state=present
+	else
+		adsp_state=missing
 	fi
-	log "RP6OS_SESSION_FAIL try=$fail $reason"
-done
+	msg=$(printf '\n\nrp6-os: gamescope did not start.\n%s\nGPU firmware qcom/a740_sqe.fw: %s\nADSP firmware adsp.mbn: %s\nLogs: RP6-ESP/rp6os-logs (newest number) and /run/rp6/session-vulkan.txt.\nInternal storage was not written.\nThis screen is untested on device.\n' \
+		"$reason" "$sqe_state" "$adsp_state")
+	if [ -w "$session_log" ]; then
+		printf '%s\n' "$msg" >>"$session_log"
+	fi
+	printf '%s\n' "$msg" >/dev/tty1 2>/dev/null || true
+	if [ "$qemu" -eq 1 ] && [ -w /dev/console ]; then
+		printf '%s\n' "$msg" >/dev/console
+	fi
+	while true; do
+		sleep 20
+	done
+}
 
-log "RP6OS_SESSION_FALLBACK $reason"
-sqe=/lib/firmware/qcom/a740_sqe.fw
-adsp=/lib/firmware/qcom/sm8550/retroidpocket/rp6/adsp.mbn
-if [ -f "$sqe" ]; then
-	sqe_state=present
-else
-	sqe_state=missing
+if [ -f "$steam_root/.rp6-steam-ready" ]; then
+	export PATH="${HOME}/.local/bin:${PATH}"
+	log "RP6OS_SESSION_LAUNCH"
+	# shellcheck disable=SC2086
+	set -- gamescope $GS_PANEL -e -- steam -gamepadui
+	log "RP6OS_SESSION_ARGV=$*"
+	hold_gamescope "$@"
+	exit 0
 fi
-if [ -f "$adsp" ]; then
-	adsp_state=present
-else
-	adsp_state=missing
-fi
-while true; do
-	printf '\n\nrp6-os: gamescope did not start.\n%s\nGPU firmware qcom/a740_sqe.fw: %s\nADSP firmware adsp.mbn: %s\nLogs: RP6-ESP/rp6os-logs (newest number). Internal storage was not written.\nThis screen is untested on device.\n' \
-		"$reason" "$sqe_state" "$adsp_state" >/dev/console 2>/dev/null || true
-	printf '\n\nrp6-os: gamescope did not start.\n%s\nGPU firmware qcom/a740_sqe.fw: %s\nADSP firmware adsp.mbn: %s\nLogs: RP6-ESP/rp6os-logs (newest number). Internal storage was not written.\nThis screen is untested on device.\n' \
-		"$reason" "$sqe_state" "$adsp_state" >/dev/tty1 2>/dev/null || true
-	sleep 20
-done
+
+log "RP6OS_SESSION_LAUNCH"
+log "RP6OS_SESSION_PROOF reason=no-steam"
+# shellcheck disable=SC2086
+set -- gamescope $GS_PANEL --expose-wayland -- /usr/libexec/rp6-turnip-proof
+log "RP6OS_SESSION_ARGV=$*"
+hold_gamescope "$@"
+exit 0
