@@ -96,4 +96,51 @@ CONFIG_DEBUG_INFO_NONE=y
 # CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT is not set
 # CONFIG_DEBUG_INFO_REDUCED is not set
 
+# fbcon=rotate: is ignored unless this is y. v7.4-rc6
+# drivers/video/fbdev/core/fbcon.c forces FB_ROTATE_UR in
+# fbcon_set_rotation when CONFIG_FRAMEBUFFER_CONSOLE_ROTATION is off,
+# after still parsing the command line. arm64 defconfig does not set
+# it. The 590d1d1 photo is that unrotated console.
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
+
+# Thermal and the PWM fan, from the v7.4-rc6 devicetree this board
+# includes (qcs8550-ayntec-common.dtsi -> qcs8550.dtsi -> sm8550.dtsi,
+# plus pm8550.dtsi). These symbols are already selected by arm64
+# defconfig; they are pinned here so a later defconfig cannot drop them.
+#   sm8550.dtsi tsens0/1/2: compatible "qcom,sm8550-tsens", "qcom,tsens-v2"
+#     -> drivers/thermal/qcom, CONFIG_QCOM_TSENS (depends on NVMEM_QCOM_QFPROM,
+#        which defconfig sets =y)
+#   pm8550.dtsi temp-alarm@a00: compatible "qcom,spmi-temp-alarm"
+#     -> CONFIG_QCOM_SPMI_TEMP_ALARM
+#   qcs8550-ayntec-common.dtsi pwm-fan: compatible "pwm-fan",
+#     pwms = <&pm8550_pwm 3 50000>, cooling-maps on the cpu thermal zones
+#     -> CONFIG_SENSORS_PWM_FAN
+#   pm8550.dtsi pwm: compatible "qcom,pm8550-pwm", "qcom,pm8350c-pwm"
+#     -> drivers/leds/rgb/leds-qcom-lpg.c, CONFIG_LEDS_QCOM_LPG
+# CONFIG_THERMAL_HWMON exposes those zones under /sys/class/hwmon. It
+# depends on HWMON=y. CONFIG_QCOM_LMH is not pinned: v7.4-rc6
+# drivers/thermal/qcom/lmh.c matches only qcom,sc8180x-lmh,
+# qcom,sdm845-lmh, and qcom,sm8150-lmh, and sm8550.dtsi has no lmh node.
+# The Kconfig text says newer SoCs configure LMH in firmware.
+CONFIG_THERMAL=y
+CONFIG_THERMAL_OF=y
+CONFIG_THERMAL_HWMON=y
+CONFIG_HWMON=y
+CONFIG_QCOM_TSENS=y
+CONFIG_QCOM_SPMI_TEMP_ALARM=m
+CONFIG_PWM=y
+CONFIG_LEDS_QCOM_LPG=m
+CONFIG_SENSORS_PWM_FAN=m
+
+# UFS firmware partitions on this SoC can be erofs or squashfs as well
+# as ext4 and vfat. erofs is off in arm64 defconfig. squashfs is y, and
+# its lz4/xz decompressors are not. rp6-firmware mounts them read-only.
+CONFIG_EROFS_FS=y
+CONFIG_EROFS_FS_ZIP=y
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_ZLIB=y
+CONFIG_SQUASHFS_LZ4=y
+CONFIG_SQUASHFS_XZ=y
+
 # Binhost CFLAGS are not applied here. The kernel build uses its own flags.

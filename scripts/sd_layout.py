@@ -184,9 +184,24 @@ def mib_to_sectors(mib: int) -> int:
 
 # Last console= is /dev/console (kernel admin-guide/serial-console.rst).
 # tty1 is the VT fbcon attaches to the panel. ttyMSM0 stays in the list
-# so the UART still receives kernel messages. fbcon=rotate:1 is 90 degrees
-# clockwise, the same turn as the DT rotation of 270 counter-clockwise.
-FBCON_ROTATE = "fbcon=rotate:1"
+# so the UART still receives kernel messages.
+#
+# fbcon=rotate:3 is 90 degrees counter-clockwise (FB_ROTATE_CCW). The
+# 590d1d1 photo, with rotation compiled out, shows the native scanout:
+# text is upright in portrait with ABXY at the top, and reads
+# top-to-bottom when the unit is held landscape with ABXY on the right.
+# That landscape hold is a 90 degree clockwise turn of the device, so
+# the console has to be drawn 90 degrees counter-clockwise.
+#
+# Panel DT rotation = <270> is degrees counter-clockwise. v7.4-rc6
+# drm_of_get_panel_orientation maps 270 to LEFT_UP.
+# drm_client_rotation maps LEFT_UP to DRM_MODE_ROTATE_90 and returns
+# false for 90 and 270 (no hardware rotation). drm_fbdev_helper then
+# sets fbcon_rotate_hint to FB_ROTATE_CCW. fbcon.c applies the command
+# line first and the hint only when the command line is absent, so
+# rotate:3 is the value that agrees with the hint. rotate:1 is the
+# opposite turn and would override the hint.
+FBCON_ROTATE = "fbcon=rotate:3"
 DEVICE_CONSOLE = "console=ttyMSM0,115200 console=tty1"
 
 # Redistributable files the image must contain under /lib/firmware.

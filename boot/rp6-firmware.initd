@@ -1,11 +1,11 @@
 #!/sbin/openrc-run
 # Copy signed ADSP/CDSP/speaker blobs from internal UFS before remoteproc
-# probes. The helper only mounts ufshcd disks, and only with ro,noload
-# where the filesystem has a journal. It always returns success so a
+# probes. The helper only mounts disks whose SCSI host is ufshcd. The
+# disk's own driver is sd; the 590d1d1 helper treated that as "not UFS"
+# and skipped every partition. Mounts are ro,noload where the filesystem
+# has a journal, and ro otherwise. It always returns success so a
 # missing partition cannot stall the boot runlevel. timeout is a second
 # cap around the helper's own deadline.
-#
-# Nothing here has been run on the Pocket 6.
 
 description="Copy Pocket 6 signed firmware from read-only UFS mounts"
 
