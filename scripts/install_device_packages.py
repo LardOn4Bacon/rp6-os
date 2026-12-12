@@ -186,11 +186,15 @@ def install(root: Path, binhost: Path) -> None:
             die("alsa-ucm-conf did not install /usr/share/alsa/ucm2")
         if (root / "usr" / "lib" / "systemd" / "systemd").exists():
             die("packages pulled systemd as pid 1")
-        fex = root / "usr" / "bin" / "FEXInterpreter"
+        fex = root / "usr" / "bin" / "FEX"
         if not fex.is_file() or not os.access(fex, os.X_OK):
-            die("FEX did not install /usr/bin/FEXInterpreter")
-        if not (root / "usr" / "bin" / "FEX").is_file() and not (root / "usr" / "bin" / "FEXLoader").is_file():
-            die("FEX did not install FEX or FEXLoader")
+            die("FEX did not install /usr/bin/FEX")
+        bash = root / "usr" / "bin" / "FEXBash"
+        if not bash.is_file() or not os.access(bash, os.X_OK):
+            die("FEX did not install /usr/bin/FEXBash")
+        binfmt = root / "usr" / "lib" / "binfmt.d" / "FEX-x86_64.conf"
+        if not binfmt.is_file() or b"/bin/FEX" not in binfmt.read_bytes():
+            die("FEX did not install a binfmt registration for /usr/bin/FEX")
         retro = root / "usr" / "bin" / "retroarch"
         if not retro.is_file() or not os.access(retro, os.X_OK):
             die("RetroArch did not install /usr/bin/retroarch")

@@ -286,9 +286,14 @@ def esp_needles(rel: str) -> tuple[bytes, ...]:
 
 def check_gaming_stack(slot: Path, slot_name: str) -> None:
     """FEX, RetroArch, Decky, and the data-partition helper on one root."""
-    require_elf(slot, "usr/bin/FEXInterpreter")
-    if resolve_inside(slot, "usr/bin/FEX") is None and resolve_inside(slot, "usr/bin/FEXLoader") is None:
-        die(f"{slot_name} has neither FEX nor FEXLoader")
+    require_elf(slot, "usr/bin/FEX")
+    for name in ("FEXInterpreter", "FEXLoader"):
+        link = slot / "usr" / "bin" / name
+        if not link.is_symlink() or os.readlink(link) != "FEX":
+            die(f"{slot_name} {name} does not point at FEX")
+    binfmt = slot / "usr" / "lib" / "binfmt.d" / "FEX-x86_64.conf"
+    if not binfmt.is_file() or b"/bin/FEX" not in binfmt.read_bytes():
+        die(f"{slot_name} FEX binfmt registration does not name /usr/bin/FEX")
     bash = slot / "usr" / "bin" / "FEXBash"
     if not bash.exists() or not os.access(bash, os.X_OK):
         die(f"{slot_name} FEXBash is not executable")

@@ -143,6 +143,39 @@ def poll_seconds() -> float:
     return float(int(raw))
 
 
+def current_branch() -> str:
+    """Branch this workflow is building.
+
+    pull_request sets GITHUB_HEAD_REF to the source branch and
+    GITHUB_REF_NAME to a merge ref. push sets GITHUB_REF_NAME.
+    """
+    head = os.environ.get("GITHUB_HEAD_REF", "").strip()
+    if head:
+        return head
+    ref = os.environ.get("GITHUB_REF_NAME", "").strip()
+    if ref and not ref.endswith("/merge"):
+        return ref
+    return "main"
+
+
+def choose_reuse_run(runs: list[dict], branch: str) -> dict:
+    """Newest success on `branch`, then newest success on main.
+
+    A cursor branch that already built its packages can reuse that
+    artifact when a later commit does not change the inputs. main is
+    the fallback when the branch has no successful run.
+    """
+    if branch and branch != "main":
+        preferred = [
+            run
+            for run in runs
+            if run.get("conclusion") == "success" and run.get("headBranch") == branch
+        ]
+        if preferred:
+            return preferred[0]
+    return select_run(runs, "main")
+
+
 def select_run(runs: list[dict], branch: str = "main") -> dict:
     """Newest successful run, preferring `branch`.
 
@@ -403,7 +436,7 @@ def decide(
 
 def reuse_unchanged(workflow: str, sha: str) -> dict:
     try:
-        run = select_run(list_runs(workflow))
+        run = choose_reuse_run(list_runs(workflow, limit="40"), current_branch())
     except Fail as exc:
         raise Fail(
             f"{workflow}: this commit does not touch those inputs, no run for {sha} "
@@ -659,6 +692,16 @@ def self_test() -> None:
     only_other = [{"conclusion": "success", "headBranch": "other", "databaseId": 7}]
     if select_run(only_other)["databaseId"] != 7:
         die("select_run dropped the only success")
+    branch_then_main = [
+        {"conclusion": "success", "headBranch": "cursor/example", "databaseId": 9},
+        {"conclusion": "success", "headBranch": "main", "databaseId": 4},
+    ]
+    if choose_reuse_run(branch_then_main, "cursor/example")["databaseId"] != 9:
+        die("reuse did not keep the branch package set")
+    if choose_reuse_run(branch_then_main, "main")["databaseId"] != 4:
+        die("reuse on main did not stay on main")
+    if choose_reuse_run(branch_then_main, "cursor/missing")["databaseId"] != 4:
+        die("reuse without a branch run did not fall back to main")
     try:
         select_run([{"conclusion": "failure", "headBranch": "main", "databaseId": 1}])
     except Fail:

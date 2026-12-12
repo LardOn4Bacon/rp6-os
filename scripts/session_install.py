@@ -287,11 +287,14 @@ def install_shortcuts(root: Path, uid: int, gid: int) -> None:
 
 
 def link_fex_names(root: Path) -> None:
+    """FEX 2610 installs the interpreter as FEX. Keep the older names too."""
     bindir = root / "usr" / "bin"
     fex = bindir / "FEX"
-    loader = bindir / "FEXLoader"
-    if fex.is_file() and not loader.exists():
-        loader.symlink_to("FEX")
+    if fex.is_file():
+        for name in ("FEXInterpreter", "FEXLoader"):
+            link = bindir / name
+            if not link.exists():
+                link.symlink_to("FEX")
     bash = bindir / "FEXBash"
     if not bash.exists():
         bash.write_bytes((REPO / "boot" / "FEXBash").read_bytes())
