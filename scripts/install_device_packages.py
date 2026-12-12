@@ -7,7 +7,8 @@ RP6OS_SESSION_DEFERRED reason=no-gamescope. This installs the device
 atoms with emerge -G from that binhost: Mesa (Turnip / freedreno),
 dbus, elogind, pambase, and gamescope, plus ALSA utilities, ALSA UCM
 configs, PipeWire, and WirePlumber, and the runtime dependencies those
-binpkgs pull. FEX is not installed. The QEMU lavapipe Mesa is not
+binpkgs pull. FEX host binaries and RetroArch are installed. The
+FEX RootFS and the Steam client are not. The QEMU lavapipe Mesa is not
 installed. The compiler is masked so a missing binpkg fails instead of
 compiling.
 
@@ -50,6 +51,8 @@ DEVICE_KEYS = (
     "ALSA_UCM_ATOM",
     "PIPEWIRE_ATOM",
     "WIREPLUMBER_ATOM",
+    "FEX_ATOM",
+    "RETROARCH_ATOM",
     "NM_ATOM",
     "WPA_ATOM",
     "REGDB_ATOM",
@@ -67,8 +70,12 @@ def die(message: str) -> None:
 
 def device_atoms(pins: dict[str, str]) -> list[str]:
     atoms = [pins[key] for key in DEVICE_KEYS]
-    if pins["FEX_ATOM"] in atoms or pins["SWIFTSHADER_ATOM"] in atoms:
-        die("device image atoms include FEX or SwiftShader")
+    if pins["SWIFTSHADER_ATOM"] in atoms:
+        die("device image atoms include SwiftShader")
+    if pins["FEX_ATOM"] not in atoms:
+        die("device image atoms omit FEX")
+    if pins["RETROARCH_ATOM"] not in atoms:
+        die("device image atoms omit RetroArch")
     if pins["GAMESCOPE_ATOM"] not in atoms:
         die("device image atoms omit gamescope")
     return atoms
@@ -182,7 +189,22 @@ def install(root: Path, binhost: Path) -> None:
         if not (root / "usr" / "share" / "alsa" / "ucm2").is_dir():
             die("alsa-ucm-conf did not install /usr/share/alsa/ucm2")
         if (root / "usr" / "lib" / "systemd" / "systemd").exists():
-            die("audio packages pulled systemd as pid 1")
+            die("packages pulled systemd as pid 1")
+        fex = root / "usr" / "bin" / "FEX"
+        if not fex.is_file() or not os.access(fex, os.X_OK):
+            die("FEX did not install /usr/bin/FEX")
+        bash = root / "usr" / "bin" / "FEXBash"
+        if not bash.is_file() or not os.access(bash, os.X_OK):
+            die("FEX did not install /usr/bin/FEXBash")
+        binfmt = root / "usr" / "lib" / "binfmt.d" / "FEX-x86_64.conf"
+        if not binfmt.is_file() or b"/bin/FEX" not in binfmt.read_bytes():
+            die("FEX did not install a binfmt registration for /usr/bin/FEX")
+        retro = root / "usr" / "bin" / "retroarch"
+        if not retro.is_file() or not os.access(retro, os.X_OK):
+            die("RetroArch did not install /usr/bin/retroarch")
+        for name in ("es-de", "emulationstation", "box64"):
+            if (root / "usr" / "bin" / name).exists():
+                die(f"{name} was installed")
         nmcli = root / "usr" / "bin" / "nmcli"
         if not nmcli.is_file() or not os.access(nmcli, os.X_OK):
             die("NetworkManager did not install /usr/bin/nmcli")
@@ -225,14 +247,16 @@ def self_test() -> None:
         "media-libs/alsa-ucm-conf",
         "media-video/pipewire",
         "media-video/wireplumber",
+        "=app-emulation/FEX-2610",
+        "=games-emulation/retroarch-1.22.2",
         "=net-misc/networkmanager-1.56.1",
         "net-wireless/wpa_supplicant",
         "net-wireless/wireless-regdb",
         "=media-libs/libsdl2-2.32.10",
     ]:
         die(f"device atoms drifted: {atoms}")
-    if pins["FEX_ATOM"] in atoms or pins["SWIFTSHADER_ATOM"] in atoms:
-        die("device atoms include FEX or SwiftShader")
+    if pins["SWIFTSHADER_ATOM"] in atoms:
+        die("device atoms include SwiftShader")
     print("self-test ok", flush=True)
 
 

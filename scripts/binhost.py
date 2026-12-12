@@ -52,6 +52,7 @@ ENV_KEYS = (
     "REGDB_ATOM",
     "LIBSDL_ATOM",
     "FEX_ATOM",
+    "RETROARCH_ATOM",
     "SWIFTSHADER_ATOM",
     "BINPKG_FORMAT",
     "BINPKG_SIGNING",
@@ -128,6 +129,7 @@ def atoms(pins: dict[str, str]) -> list[str]:
         pins["REGDB_ATOM"],
         pins["LIBSDL_ATOM"],
         pins["FEX_ATOM"],
+        pins["RETROARCH_ATOM"],
     ]
 
 
@@ -490,8 +492,10 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 "-teamd -ovs -ofono -audit -selinux -syslog -resolvconf -test "
                 "-vala -gtk-doc -gnutls",
                 "net-wireless/wpa_supplicant dbus",
-                # Wayland and a game controller. X, ALSA, and Pulse stay off.
-                # custom-cflags keeps the armv8.2-a baseline.
+                # Wayland and a game controller for the Wi-Fi wizard.
+                # RetroArch links this SDL for the gamepad and uses its own
+                # Vulkan and ALSA. X and Pulse stay off. custom-cflags keeps
+                # the armv8.2-a baseline.
                 "media-libs/libsdl2 custom-cflags wayland gles2 joystick video udev "
                 "-X -opengl -vulkan -alsa -pulseaudio -pipewire -jack -sndio -nas "
                 "-libsamplerate -dbus -kms -sound",
@@ -512,6 +516,7 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 "media-libs/libdisplay-info ~arm64",
                 "media-video/pipewire ~arm64",
                 "media-video/wireplumber ~arm64",
+                "games-emulation/retroarch ~arm64",
                 "net-wireless/wpa_supplicant ~arm64",
                 "net-wireless/wireless-regdb ~arm64",
                 "",
@@ -1123,6 +1128,11 @@ def self_test() -> None:
     assert pins["REGDB_ATOM"] in atoms(pins)
     assert pins["LIBSDL_ATOM"] in atoms(pins)
     assert pins["FEX_ATOM"] == "=app-emulation/FEX-2610"
+    assert pins["RETROARCH_ATOM"] == "=games-emulation/retroarch-1.22.2"
+    assert pins["RETROARCH_ATOM"] in atoms(pins)
+    workflow = (REPO / ".github" / "workflows" / "binhost.yml").read_text(encoding="utf-8")
+    if 'branches: [main, "cursor/**"]' not in workflow:
+        die("binhost workflow does not run on cursor branches")
     assert pins["SWIFTSHADER_ATOM"] not in atoms(pins)
     assert "video_cards_lavapipe" in lavapipe_mesa_use(pins)
     assert "-video_cards_freedreno" in lavapipe_mesa_use(pins).split()

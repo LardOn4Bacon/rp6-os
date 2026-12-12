@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Grow the rp6-os SD data partition and bind it over /home.
+
+The card image ships a small ext4 placeholder. Steam, the FEX RootFS,
+Proton prefixes, and RetroArch saves need the rest of the card, not
+the A/B root slots. This only edits a disk whose MBR signature is the
+rp6-os disk id, whose fourth partition is type 0xda, and whose
+filesystem label and UUID are the data partition's. A UFS driver is
+refused even if those ids matched. Internal storage is not opened.
+
+A slack smaller than 64 MiB is left alone, so the built image and the
+QEMU virt disk (a few trailing sectors) are not rewritten.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+DISK_SIGNATURE = 0x6F0E2C4A
+DATA_LABEL = "rp6-data"
+DATA_UUID = "f5a000da-7b24-4f10-8a55-0e51b0e5a0da"
+PART_TYPE = 0xDA
+MIN_SLACK_SECTORS = 64 * 1024 * 1024 // 512
+DATA_MOUNT = Path("/var/lib/rp6/data")
+HOME = Path("/home")
+SECTOR = 512
+
+
+def disk_name(partition: str) -> str:
+    """Whole-disk name for a partition node name (mmcblk1p4, nvme0n1p4, vda4)."""
+    name = Path(partition).name
+    if "p" in name:
+        head, sep, tail = name.rpartition("p")
+        if sep and tail.isdigit() and head and head[-1].isdigit():
+            return head
+    trimmed = name
+    while trimmed and trimmed[-1].isdigit():
+        trimmed = trimmed[:-1]
+    return trimmed or name
+
+
+def parse_mbr(blob: bytes) -> tuple[int, list[tuple[int, int, int]]] | None:
+    if len(blob) < 512 or blob[510:512] != b"\x55\xaa":
+        return None
+    signature = int.from_bytes(blob[0x1B8:0x1BC], "little")
+    parts: list[tuple[int, int, int]] = []
+    for index in range(4):
+        entry = blob[0x1BE + 16 * index : 0x1BE + 16 * index + 16]
+        parts.append(
+            (
+                entry[4],
+                int.from_bytes(entry[8:12], "little"),
+                int.from_bytes(entry[12:16], "little"),
+            )
+        )
+    return signature, parts
+
+
+def driver_text(sysfs: Path, disk: str) -> str:
+    """Identify the block driver. A missing sysfs node is an empty string."""
+    device = sysfs / "block" / disk / "device"
+    chunks: list[str] = []
+    driver = device / "driver"
+    try:
+        if driver.is_symlink():
+            chunks.append(os.path.basename(os.readlink(driver)))
+    except OSError:
+        pass
+    try:
+        chunks.append(str(device.resolve()))
+    except OSError:
+        pass
+    return " ".join(chunks).casefold()
+
+
+def is_ufs(driver: str) -> bool:
+    folded = driver.casefold()
+    return "ufshc" in folded or "ufshcd" in folded or "/ufs" in folded or folded.startswith("ufs")
+
+
+def plan(
+    signature: int,
+    parts: list[tuple[int, int, int]],
+    disk_sectors: int,
+    driver: str,
+    label: str,
+    uuid: str,
+) -> tuple[str, int]:
+    """Return (action, new sector count). action grow is the only writer."""
+    if is_ufs(driver):
+        return "refuse-ufs", 0
+    if signature != DISK_SIGNATURE:
+        return "refuse-signature", 0
+    if len(parts) < 4:
+        return "refuse-layout", 0
+    part_type, start, current = parts[3]
+    if part_type != PART_TYPE or start <= 0 or current <= 0:
+        return "refuse-type", 0
+    if label != DATA_LABEL or uuid.casefold() != DATA_UUID:
+        return "refuse-fs", 0
+    end = (disk_sectors // 2048) * 2048
+    new_count = end - start
+    if new_count <= current:
+        return "noop", current
+    if new_count - current < MIN_SLACK_SECTORS:
+        return "noop-small", current
+    return "grow", new_count
+
+
+def seed_home(source: Path, dest_home: Path) -> str:
+    """Copy gamer's home onto the data partition once. Later boots keep it."""
+    dest_home.mkdir(parents=True, exist_ok=True)
+    source_gamer = source / "gamer"
+    dest_gamer = dest_home / "gamer"
+    if dest_gamer.exists():
+        action = "present"
+    elif source_gamer.is_dir():
+        shutil.copytree(source_gamer, dest_gamer, symlinks=True)
+        action = "copied"
+    else:
+        dest_gamer.mkdir()
+        action = "empty"
+    for rel in (
+        ".config/retroarch/saves",
+        ".config/retroarch/states",
+        ".config/retroarch/system",
+        ".config/retroarch/config",
+        ".config/retroarch/cores",
+        ".config/retroarch/info",
+        ".fex-emu/RootFS",
+        ".local/share/Steam",
+    ):
+        (dest_gamer / rel).mkdir(parents=True, exist_ok=True)
+    return action
+
+
+def mounts() -> list[tuple[str, str]]:
+    try:
+        text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    found: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 2:
+            found.append((fields[0], fields[1]))
+    return found
+
+
+def mounted_at(path: Path) -> str:
+    target = str(path)
+    for source, dest in mounts():
+        if dest == target:
+            return source
+    return ""
+
+
+def blkid(device: str) -> tuple[str, str]:
+    if not device.startswith("/dev/") or shutil.which("blkid") is None:
+        return "", ""
+    proc = subprocess.run(
+        ["blkid", "-o", "export", device],
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    label = uuid = ""
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("LABEL="):
+            label = line.split("=", 1)[1].strip()
+        elif line.startswith("UUID="):
+            uuid = line.split("=", 1)[1].strip().casefold()
+    return label, uuid
+
+
+def read_disk(disk: str) -> tuple[int, list[tuple[int, int, int]]] | None:
+    node = Path("/dev") / disk
+    try:
+        fd = os.open(node, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        blob = os.read(fd, 512)
+    finally:
+        os.close(fd)
+    return parse_mbr(blob)
+
+
+def disk_sectors(disk: str) -> int:
+    path = Path("/sys/block") / disk / "size"
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def grow(disk: str) -> str:
+    """Ask sfdisk to give partition 4 the rest of this one disk."""
+    if shutil.which("sfdisk") is None:
+        return "no-sfdisk"
+    proc = subprocess.run(
+        ["timeout", "60", "sfdisk", "--no-reread", "-N", "4", f"/dev/{disk}"],
+        input=", +\n",
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=70,
+    )
+    if proc.returncode != 0:
+        return "sfdisk-failed"
+    subprocess.run(["partx", "-u", "-n", "4", f"/dev/{disk}"], check=False, timeout=20)
+    return "resized"
+
+
+def resize_fs(device: str) -> str:
+    if shutil.which("resize2fs") is None:
+        return "no-resize2fs"
+    proc = subprocess.run(
+        ["timeout", "120", "resize2fs", device],
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=130,
+    )
+    if proc.returncode != 0:
+        return "resize2fs-failed"
+    return "resized"
+
+
+def bind_home(data: Path) -> str:
+    if mounted_at(HOME) == str(data / "home"):
+        return "already-bound"
+    if mounted_at(HOME) not in {"", "/home"} and mounted_at(HOME).startswith("/dev/"):
+        # /home is already some other block device. Leave it.
+        return "home-elsewhere"
+    seed = seed_home(HOME, data / "home")
+    proc = subprocess.run(
+        ["mount", "--bind", str(data / "home"), str(HOME)],
+        check=False,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        return f"bind-failed:{seed}"
+    return f"bound:{seed}"
+
+
+def log(line: str) -> None:
+    print(line, flush=True)
+
+
+def start() -> int:
+    source = mounted_at(DATA_MOUNT)
+    if not source.startswith("/dev/"):
+        log("RP6_EXPAND action=skip reason=data-not-mounted")
+        return 0
+    label, uuid = blkid(source)
+    disk = disk_name(source)
+    if not disk or disk == Path(source).name:
+        log("RP6_EXPAND action=skip reason=no-disk")
+        return 0
+    driver = driver_text(Path("/sys"), disk)
+    parsed = read_disk(disk)
+    sectors = disk_sectors(disk)
+    if parsed is None or sectors <= 0:
+        log("RP6_EXPAND action=skip reason=unreadable")
+        return 0
+    signature, parts = parsed
+    action, _new = plan(signature, parts, sectors, driver, label, uuid)
+    log(f"RP6_EXPAND disk={disk} action={action} driver={driver or '-'}")
+    if action == "grow":
+        table = grow(disk)
+        log(f"RP6_EXPAND table={table}")
+        if table == "resized":
+            part = source if source.startswith("/dev/") else f"/dev/{disk}p4"
+            # The mount source is the partition node the kernel already has.
+            log(f"RP6_EXPAND fs={resize_fs(source)}")
+            del part
+    if action.startswith("refuse"):
+        return 0
+    log(f"RP6_EXPAND home={bind_home(DATA_MOUNT)}")
+    return 0
+
+
+def self_test() -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from sd_layout import load_layout
+
+    layout = load_layout()
+    if int(layout["DISK_ID"], 16) != DISK_SIGNATURE:
+        raise SystemExit("disk signature drifted from sd-image.env")
+    if layout["DATA_LABEL"] != DATA_LABEL or layout["DATA_FS_UUID"] != DATA_UUID:
+        raise SystemExit("data label or uuid drifted")
+    if disk_name("/dev/mmcblk1p4") != "mmcblk1":
+        raise SystemExit("mmc parent parse drifted")
+    if disk_name("/dev/nvme0n1p4") != "nvme0n1":
+        raise SystemExit("nvme parent parse drifted")
+    if disk_name("/dev/vda4") != "vda":
+        raise SystemExit("virtio parent parse drifted")
+    if disk_name("/dev/sda2") != "sda":
+        raise SystemExit("scsi parent parse drifted")
+    parts = [(0x0C, 2048, 100), (0xDA, 200, 100), (0xDA, 300, 100), (0xDA, 4096, 1000)]
+    big = 4096 + 1000 + (80 * 1024 * 1024 // 512)
+    action, new = plan(DISK_SIGNATURE, parts, big, "mmcblk", DATA_LABEL, DATA_UUID)
+    if action != "grow" or new <= 1000:
+        raise SystemExit(f"sd card was not grown: {action} {new}")
+    small = 4096 + 1000 + 4096
+    action, _new = plan(DISK_SIGNATURE, parts, small, "virtio_blk", DATA_LABEL, DATA_UUID)
+    if action != "noop-small":
+        raise SystemExit(f"qemu slack was not ignored: {action}")
+    action, _new = plan(DISK_SIGNATURE, parts, big, "ufshcd", DATA_LABEL, DATA_UUID)
+    if action != "refuse-ufs":
+        raise SystemExit("ufs driver was accepted")
+    action, _new = plan(DISK_SIGNATURE, parts, big, "/sys/devices/platform/ufshc/host0", DATA_LABEL, DATA_UUID)
+    if action != "refuse-ufs":
+        raise SystemExit("ufshc path was accepted")
+    action, _new = plan(0x11111111, parts, big, "mmcblk", DATA_LABEL, DATA_UUID)
+    if action != "refuse-signature":
+        raise SystemExit("foreign signature was accepted")
+    action, _new = plan(DISK_SIGNATURE, parts, big, "mmcblk", "userdata", DATA_UUID)
+    if action != "refuse-fs":
+        raise SystemExit("foreign filesystem was accepted")
+    bad_type = list(parts)
+    bad_type[3] = (0x83, 4096, 1000)
+    action, _new = plan(DISK_SIGNATURE, bad_type, big, "mmcblk", DATA_LABEL, DATA_UUID)
+    if action != "refuse-type":
+        raise SystemExit("non-data partition type was accepted")
+    blob = bytearray(512)
+    blob[510:512] = b"\x55\xaa"
+    blob[0x1B8:0x1BC] = DISK_SIGNATURE.to_bytes(4, "little")
+    entry = bytearray(16)
+    entry[4] = PART_TYPE
+    entry[8:12] = (4096).to_bytes(4, "little")
+    entry[12:16] = (1000).to_bytes(4, "little")
+    blob[0x1BE + 48 : 0x1BE + 64] = entry
+    parsed = parse_mbr(bytes(blob))
+    if parsed is None or parsed[0] != DISK_SIGNATURE or parsed[1][3][2] != 1000:
+        raise SystemExit("mbr parse drifted")
+    if parse_mbr(b"\x00" * 512) is not None:
+        raise SystemExit("empty sector parsed as an mbr")
+    scratch = Path("/tmp/rp6-expand-self")
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    source = scratch / "root-home"
+    (source / "gamer").mkdir(parents=True)
+    (source / "gamer" / ".bash_profile").write_text("echo hi\n", encoding="utf-8")
+    dest = scratch / "data-home"
+    if seed_home(source, dest) != "copied":
+        raise SystemExit("home was not copied")
+    if not (dest / "gamer" / ".config" / "retroarch" / "saves").is_dir():
+        raise SystemExit("retroarch save dir was not created")
+    if not (dest / "gamer" / ".fex-emu" / "RootFS").is_dir():
+        raise SystemExit("fex rootfs dir was not created")
+    if seed_home(source, dest) != "present":
+        raise SystemExit("second seed rewrote the data home")
+    if is_ufs("virtio_blk"):
+        raise SystemExit("virtio was treated as ufs")
+    print("expand self-test ok", flush=True)
+
+
+def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        self_test()
+        return 0
+    if len(sys.argv) == 2 and sys.argv[1] == "start":
+        return start()
+    print("usage: rp6-expand start|--self-test", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

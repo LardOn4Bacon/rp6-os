@@ -26,6 +26,14 @@ The QEMU session test installs a second Mesa, built with lavapipe against Gentoo
 
 The Steam client is not in this repository. `scripts/fetch_steam_client.py` downloads it from `https://client-update.fastly.steamstatic.com/steam_client_linuxarm64`. Those bytes are proprietary, under Valve's Steam Subscriber Agreement.
 
+## RetroArch, Decky, and the layers
+
+`overlay/games-emulation/retroarch` is an original ebuild for libretro/RetroArch (GPL-3). The configure switches follow the shape of the guru overlay's RetroArch ebuild (GPL-2). No core, BIOS, or game is installed. ES-DE is not packaged.
+
+Decky Loader is fetched at first online boot from the SteamDeckHomebrew/decky-loader release. It is not committed. The OpenRC service is original. The Decky plugins under `boot/decky/` are original and talk to local helpers. Armada Store and Armada Emulation are not included. The armada-control helper is an original sysfs program. No Armada source file is copied.
+
+lsfg-vk is fetched from the upstream PancakeTAS/lsfg-vk release when an online boot runs. The Lossless Scaling DLL is not downloaded. OptiScaler ARM64EC is fetched from the upstream optiscaler/OptiScaler release when an asset name contains ARM64EC. Those bytes are not committed. Their licenses stay the upstream projects' licenses.
+
 ## Kernel patches
 
 `kernel/patches/` is GPL-2.0-only for the panel driver change and BSD-3-Clause for the board devicetree change, matching the files those patches edit. The Pocket 6 panel node takes its DSI port, reset gpio, and regulator phandles from Retroid's published `qcs8550-retroidpocket-rp6.dts` (SPDX BSD-3-Clause, copyright Teguh Sobirin). The two rear-paddle GPIOs and their keycodes are from ROCKNIX's `qcs8550-retroidpocket-rp6.dts` (SPDX BSD-3-Clause, copyright ROCKNIX). ROCKNIX's linux package file is SPDX GPL-2.0-or-later, and the package license line is GPL-2.0-only. The gamepad node quoted in the board patch header is from ROCKNIX's `qcs8550-ayn-common.dtsi` (SPDX BSD-3-Clause, copyright Teguh Sobirin). That AYN node is not instantiated. The node this tree builds is the Retroid one named in the credits above. None of those files are copied in whole. No firmware blob is added.

@@ -1,0 +1,43 @@
+#!/sbin/openrc-run
+# Decky's plugin loader, as an OpenRC service.
+# The loader binary is fetched on first online boot and is not in the
+# image. Until that file exists this service returns success and does
+# not start a process. Armada Store and Armada Emulation are not part
+# of this service.
+
+description="Decky Loader plugin_loader"
+pidfile="/run/decky-loader.pid"
+
+depend() {
+	after elogind
+	before rp6-session
+}
+
+start_pre() {
+	install -d -m 0755 /home/gamer/homebrew /home/gamer/homebrew/services /home/gamer/homebrew/plugins 2>/dev/null || true
+	if id gamer >/dev/null 2>&1; then
+		chown gamer:gamer /home/gamer/homebrew /home/gamer/homebrew/services /home/gamer/homebrew/plugins 2>/dev/null || true
+	fi
+	return 0
+}
+
+start() {
+	if [ ! -x /home/gamer/homebrew/services/PluginLoader ]; then
+		einfo "PluginLoader is not installed yet"
+		return 0
+	fi
+	start-stop-daemon --start --background --make-pidfile \
+		--pidfile "${pidfile}" \
+		--chdir /home/gamer/homebrew \
+		--exec /usr/libexec/rp6-decky \
+		|| einfo "PluginLoader did not stay up"
+	return 0
+}
+
+stop() {
+	if [ -f "${pidfile}" ]; then
+		start-stop-daemon --stop --pidfile "${pidfile}" || true
+		rm -f "${pidfile}"
+	fi
+	return 0
+}

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Run Decky's PluginLoader with the gamer home directory.
+# The process is root so the loader can bind its local port. Files it
+# creates under homebrew are given back to gamer. No unit file is used.
+set -u
+home=/home/gamer
+export HOME="$home"
+export USER=gamer
+export LOGNAME=gamer
+export DECKY_HOME="$home/homebrew"
+if [ ! -d "$DECKY_HOME" ]; then
+	exit 0
+fi
+loader="$DECKY_HOME/services/PluginLoader"
+if [ ! -x "$loader" ]; then
+	exit 0
+fi
+cd "$DECKY_HOME" || exit 0
+# A store-disable switch is not passed. The loader's store stays available.
+exec "$loader"

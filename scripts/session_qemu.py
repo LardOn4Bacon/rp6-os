@@ -402,6 +402,13 @@ def self_test() -> None:
         die("panel orientation flags drifted")
     if "rp6-turnip-proof" not in user:
         die("offline session does not launch the turnip proof")
+    if "-steamos3 -steampal -steamdeck" not in user or "-cef-enable-remote-debugging" not in user:
+        die("device steam command dropped Deck flags or CEF debugging")
+    if "rp6-online-bootstrap" not in user or "/usr/bin/retroarch" not in user:
+        die("session has no online bootstrap or RetroArch fallback")
+    head = user.index("--backend headless")
+    if user.index("rp6-online-bootstrap") < user.index("exit $?", head):
+        die("online bootstrap runs on the QEMU path")
     if "rp6-wifi-wizard" not in user or "RP6OS_WIFI_SKIP" not in user:
         die("session does not skip or run the Wi-Fi wizard")
     if "RP6OS_PIPEWIRE_START" not in user:

@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""First-online-boot client. Runs inside Gamescope. No terminal.
+
+Downloads the FEX RootFS, Valve's arm64 Steam client, and the optional
+Decky, lsfg-vk, and OptiScaler ARM64EC releases. A progress bar and a
+short label are drawn with SDL when the library loads. Button B skips
+to the offline client. QEMU virt never execs this program.
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+RESULT = Path("/tmp/rp6-bootstrap.result")
+# 5x7 glyphs, rows of 0/1, public-domain shapes for the status line.
+FONT = {
+    " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "B": ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+    "C": ["01111", "10000", "10000", "10000", "10000", "10000", "01111"],
+    "D": ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+    "E": ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    "F": ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    "G": ["01111", "10000", "10000", "10111", "10001", "10001", "01111"],
+    "H": ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "I": ["11111", "00100", "00100", "00100", "00100", "00100", "11111"],
+    "K": ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+    "L": ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    "M": ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+    "N": ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+    "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    "U": ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "V": ["10001", "10001", "10001", "10001", "01010", "01010", "00100"],
+    "X": ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+    "Y": ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+    "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": ["01110", "10001", "00001", "00010", "00100", "01000", "11111"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": ["11111", "10000", "10000", "11110", "00001", "00001", "11110"],
+    "6": ["01110", "10000", "10000", "11110", "10001", "10001", "01110"],
+    "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
+    "%": ["11001", "11010", "00010", "00100", "01000", "01011", "10011"],
+    ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+    "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+    "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+    ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
+}
+
+
+def result_word(steam_ready: bool, skipped: bool) -> str:
+    if skipped or not steam_ready:
+        return "fallback"
+    return "steam"
+
+
+class Ui:
+    def __init__(self) -> None:
+        self.ok = False
+        self.skip = False
+        self.lib = None
+        self.window = None
+        self.renderer = None
+        self._open()
+
+    def _open(self) -> None:
+        try:
+            import ctypes
+        except ImportError:
+            return
+        for soname in ("libSDL2-2.0.so.0", "libSDL2.so"):
+            try:
+                lib = ctypes.CDLL(soname)
+            except OSError:
+                continue
+            self.lib = lib
+            break
+        if self.lib is None:
+            print("RP6_BOOTSTRAP_UI=text", flush=True)
+            return
+        lib = self.lib
+        lib.SDL_Init.argtypes = [ctypes.c_uint32]
+        lib.SDL_Init.restype = ctypes.c_int
+        lib.SDL_CreateWindow.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        lib.SDL_CreateWindow.restype = ctypes.c_void_p
+        lib.SDL_CreateRenderer.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32]
+        lib.SDL_CreateRenderer.restype = ctypes.c_void_p
+        lib.SDL_SetRenderDrawColor.argtypes = [ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8]
+        lib.SDL_RenderClear.argtypes = [ctypes.c_void_p]
+        lib.SDL_RenderClear.restype = ctypes.c_int
+        lib.SDL_RenderFillRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.SDL_RenderPresent.argtypes = [ctypes.c_void_p]
+        lib.SDL_PollEvent.argtypes = [ctypes.c_void_p]
+        lib.SDL_PollEvent.restype = ctypes.c_int
+        lib.SDL_DestroyRenderer.argtypes = [ctypes.c_void_p]
+        lib.SDL_DestroyWindow.argtypes = [ctypes.c_void_p]
+        lib.SDL_Quit.argtypes = []
+        video = 0x00000020
+        gamepad = 0x00002000
+        if lib.SDL_Init(video | gamepad) != 0:
+            print("RP6_BOOTSTRAP_UI=text", flush=True)
+            return
+        centered = 0x2FFF0000
+        self.window = lib.SDL_CreateWindow(b"rp6-os", centered, centered, 1280, 720, 0x00000004)
+        if not self.window:
+            print("RP6_BOOTSTRAP_UI=text", flush=True)
+            return
+        self.renderer = lib.SDL_CreateRenderer(self.window, -1, 0x00000002) or lib.SDL_CreateRenderer(
+            self.window, -1, 0x00000001
+        )
+        self.ok = self.renderer is not None
+        print(f"RP6_BOOTSTRAP_UI={'sdl' if self.ok else 'text'}", flush=True)
+
+    def pump(self) -> None:
+        if not self.ok or self.lib is None:
+            return
+        import ctypes
+
+        event = ctypes.create_string_buffer(56)
+        while self.lib.SDL_PollEvent(ctypes.cast(event, ctypes.c_void_p)):
+            kind = int.from_bytes(event.raw[:4], "little")
+            if kind in {0x603, 0x653}:
+                button = event.raw[12]
+                if button == 1:
+                    self.skip = True
+            elif kind == 0x300 and len(event.raw) >= 24:
+                sym = int.from_bytes(event.raw[20:24], "little", signed=True)
+                if sym in {27, 98, 66}:
+                    self.skip = True
+
+    def _rect(self, x: int, y: int, w: int, h: int, color: tuple[int, int, int]) -> None:
+        import ctypes
+
+        if not self.ok or self.lib is None:
+            return
+        self.lib.SDL_SetRenderDrawColor(self.renderer, color[0], color[1], color[2], 255)
+        blob = (ctypes.c_int * 4)(x, y, w, h)
+        self.lib.SDL_RenderFillRect(self.renderer, ctypes.cast(blob, ctypes.c_void_p))
+
+    def _text(self, text: str, x: int, y: int, scale: int = 4) -> None:
+        cursor = x
+        for char in text.upper():
+            rows = FONT.get(char, FONT[" "])
+            for row, bits in enumerate(rows):
+                for col, bit in enumerate(bits):
+                    if bit == "1":
+                        self._rect(cursor + col * scale, y + row * scale, scale - 1, scale - 1, (230, 236, 240))
+            cursor += 6 * scale
+
+    def draw(self, title: str, step: int, total: int, detail: str) -> None:
+        self.pump()
+        if not self.ok or self.lib is None:
+            return
+        self.lib.SDL_SetRenderDrawColor(self.renderer, 16, 18, 22, 255)
+        self.lib.SDL_RenderClear(self.renderer)
+        self._text(title, 48, 48, 6)
+        self._text(detail[:42], 48, 120, 3)
+        width = 1180
+        self._rect(48, 220, width, 36, (40, 44, 52))
+        filled = int(width * step / total) if total else 0
+        if filled > 0:
+            self._rect(48, 220, filled, 36, (70, 170, 120))
+        self._text("B SKIPS", 48, 300, 4)
+        self.lib.SDL_RenderPresent(self.renderer)
+
+    def close(self) -> None:
+        if self.lib is None:
+            return
+        if self.renderer:
+            self.lib.SDL_DestroyRenderer(self.renderer)
+        if self.window:
+            self.lib.SDL_DestroyWindow(self.window)
+        self.lib.SDL_Quit()
+
+
+def run_step(ui: Ui, title: str, argv: list[str], index: int, total: int) -> int:
+    print(f"RP6_BOOTSTRAP_STEP={title}", flush=True)
+    ui.draw(title, index, total, "STARTING")
+    if ui.skip:
+        return 2
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    detail = title
+    assert proc.stdout is not None
+    pipe = proc.stdout.fileno()
+    os.set_blocking(pipe, False)
+    while True:
+        ui.pump()
+        if ui.skip:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+            return 2
+        ready, _write, _err = select.select([pipe], [], [], 0.1)
+        if ready:
+            line = proc.stdout.readline()
+            if line:
+                text = line.strip()
+                print(text, flush=True)
+                if text.startswith("RP6_"):
+                    detail = text[:42]
+        if proc.poll() is not None:
+            break
+        ui.draw(title, index, total, detail)
+    ui.draw(title, index + 1, total, "DONE" if proc.returncode == 0 else "FAILED")
+    return proc.returncode or 0
+
+
+def steps(home: Path) -> list[tuple[str, list[str]]]:
+    py = sys.executable or "python3"
+    return [
+        ("FEX ROOTFS", [py, "/usr/libexec/rp6-fetch-fex-rootfs"]),
+        ("STEAM", [py, "/usr/libexec/rp6-steam-bootstrap"]),
+        ("SHORTCUT", [py, "/usr/libexec/rp6-steam-shortcuts"]),
+        ("DECKY", [py, "/usr/libexec/rp6-fetch-layers", "decky"]),
+        ("LSFG-VK", [py, "/usr/libexec/rp6-fetch-layers", "lsfg"]),
+        ("OPTISCALER", [py, "/usr/libexec/rp6-fetch-layers", "optiscaler"]),
+    ]
+
+
+def start_loader(home: Path) -> None:
+    loader = home / "homebrew/services/PluginLoader"
+    if not loader.is_file():
+        print("RP6_BOOTSTRAP_DECKY=absent", flush=True)
+        return
+    if not Path("/usr/libexec/rp6-decky").is_file():
+        return
+    subprocess.Popen(
+        ["/usr/libexec/rp6-decky"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    print("RP6_BOOTSTRAP_DECKY=started", flush=True)
+
+
+def write_result(word: str) -> None:
+    RESULT.write_text(word + "\n", encoding="utf-8")
+    print(f"RP6_BOOTSTRAP_RESULT={word}", flush=True)
+
+
+def self_test() -> None:
+    if result_word(True, False) != "steam":
+        raise SystemExit("ready client did not select steam")
+    if result_word(True, True) != "fallback":
+        raise SystemExit("skip did not win")
+    if result_word(False, False) != "fallback":
+        raise SystemExit("missing client selected steam")
+    if FONT["A"][0] != "01110" or FONT["0"][0] != "01110":
+        raise SystemExit("glyph drifted")
+    if "B" not in FONT or "S" not in FONT:
+        raise SystemExit("skip label glyphs missing")
+    print("online-bootstrap self-test ok", flush=True)
+
+
+def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        self_test()
+        return 0
+    home = Path(os.environ.get("HOME", "/home/gamer"))
+    ui = Ui()
+    skipped = False
+    plan = steps(home)
+    try:
+        for index, (title, argv) in enumerate(plan):
+            if not Path(argv[1]).is_file():
+                print(f"RP6_BOOTSTRAP_SKIP missing={argv[1]}", flush=True)
+                ui.draw(title, index + 1, len(plan), "ABSENT")
+                continue
+            code = run_step(ui, title, argv, index, len(plan))
+            if code == 2:
+                skipped = True
+                break
+        if not skipped:
+            start_loader(home)
+        ready = (home / ".local/share/Steam/.rp6-steam-ready").is_file()
+        write_result(result_word(ready, skipped))
+    finally:
+        ui.close()
+        if not RESULT.is_file():
+            write_result("fallback")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

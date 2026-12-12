@@ -139,6 +139,37 @@ def default_dir() -> Path:
     return home / ".fex-emu" / "RootFS"
 
 
+# Host thunks map guest Vulkan and GL onto the aarch64 Mesa ICD.
+# Adreno 740's Vulkan driver is Turnip. The FEX package is built with
+# thunk libraries off; these keys are the configuration those libraries
+# use when they are installed later.
+THUNK_LIBS = {
+    "libvulkan.so.1": "libvulkan.so.1",
+    "libGL.so.1": "libGL.so.1",
+    "libEGL.so.1": "libEGL.so.1",
+    "libGLX.so.0": "libGLX.so.0",
+    "libasound.so.2": "libasound.so.2",
+    "libX11.so.6": "libX11.so.6",
+    "libwayland-client.so.0": "libwayland-client.so.0",
+}
+
+
+def config_document(rootfs: str) -> dict:
+    return {
+        "Config": {
+            "RootFS": rootfs,
+            "TSOEnabled": "1",
+            "ThunkHostLibs": "1",
+            "ThunkGuestLibs": "1",
+            "ThunkConfig": THUNK_LIBS,
+        }
+    }
+
+
+def config_text(rootfs: str) -> str:
+    return json.dumps(config_document(rootfs), indent=2) + "\n"
+
+
 def install_live(dest_dir: Path) -> None:
     print(f"RP6_FEX_ROOTFS_LICENSE={LICENSE}", flush=True)
     print(f"RP6_FEX_ROOTFS_INDEX={INDEX_URL}", flush=True)
@@ -155,25 +186,30 @@ def install_live(dest_dir: Path) -> None:
     print(f"RP6_FEX_ROOTFS_URL={url}", flush=True)
     if not dest.is_file():
         request = urllib.request.Request(url, headers={"User-Agent": "rp6-os-fex-rootfs"})
+        total = 0
+        next_mark = 8 * 1024 * 1024
         with urllib.request.urlopen(request, timeout=600) as handle, dest.open("wb") as out:
             while True:
                 chunk = handle.read(1024 * 1024)
                 if not chunk:
                     break
                 out.write(chunk)
+                total += len(chunk)
+                if total >= next_mark:
+                    print(f"RP6_PROGRESS step=fex bytes={total}", flush=True)
+                    next_mark += 8 * 1024 * 1024
+        print(f"RP6_PROGRESS step=fex bytes={total} done=1", flush=True)
     digest = xxh3_64(dest)
     if digest is None:
         print("RP6_FEX_ROOTFS_HASH=skipped-no-libxxhash", flush=True)
     else:
         got = f"{digest:x}"
         if got != expected.lower():
+            dest.unlink(missing_ok=True)
             die(f"XXH3 mismatch for {filename}: {got} != {expected}")
         print(f"RP6_FEX_ROOTFS_HASH={got}", flush=True)
     config = dest_dir.parent / "Config.json"
-    config.write_text(
-        json.dumps({"Config": {"RootFS": str(dest)}}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    config.write_text(config_text(str(dest)), encoding="utf-8")
     print(f"RP6_FEX_ROOTFS_CONFIG={config}", flush=True)
 
 
@@ -185,6 +221,14 @@ def self_test() -> None:
         die("selector URL drifted")
     if "Ubuntu" in name:
         die("selector preferred Ubuntu")
+    document = config_document("/home/gamer/.fex-emu/RootFS/Fedora.sqsh")
+    config = document["Config"]
+    if config["ThunkHostLibs"] != "1" or config["TSOEnabled"] != "1":
+        die("fex config did not enable thunks")
+    if config["ThunkConfig"].get("libvulkan.so.1") != "libvulkan.so.1":
+        die("fex config did not name the host Vulkan library")
+    if "RootFS" not in config:
+        die("fex config dropped RootFS")
     print("fex-rootfs self-test ok", flush=True)
 
 

@@ -1,0 +1,10 @@
+{
+  "name": "LSFG-VK",
+  "author": "rp6-os",
+  "api_version": 1,
+  "flags": [],
+  "publish": {
+    "description": "Enables the fetched lsfg-vk Vulkan layer. The Lossless Scaling DLL is not downloaded.",
+    "tags": ["utility"]
+  }
+}

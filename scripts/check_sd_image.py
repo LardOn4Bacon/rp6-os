@@ -284,6 +284,88 @@ def esp_needles(rel: str) -> tuple[bytes, ...]:
     return CONTENT_NEEDLES
 
 
+def check_gaming_stack(slot: Path, slot_name: str) -> None:
+    """FEX, RetroArch, Decky, and the data-partition helper on one root."""
+    require_elf(slot, "usr/bin/FEX")
+    for name in ("FEXInterpreter", "FEXLoader"):
+        link = slot / "usr" / "bin" / name
+        if not link.is_symlink() or os.readlink(link) != "FEX":
+            die(f"{slot_name} {name} does not point at FEX")
+    binfmt = slot / "usr" / "lib" / "binfmt.d" / "FEX-x86_64.conf"
+    if not binfmt.is_file() or b"/bin/FEX" not in binfmt.read_bytes():
+        die(f"{slot_name} FEX binfmt registration does not name /usr/bin/FEX")
+    bash = slot / "usr" / "bin" / "FEXBash"
+    if not bash.exists() or not os.access(bash, os.X_OK):
+        die(f"{slot_name} FEXBash is not executable")
+    require_elf(slot, "usr/bin/retroarch")
+    for name in ("es-de", "emulationstation", "box64"):
+        if (slot / "usr" / "bin" / name).exists():
+            die(f"{slot_name} installed {name}")
+    pairs = (
+        ("etc/init.d/rp6-expand", REPO / "boot" / "rp6-expand.initd", "boot"),
+        ("etc/init.d/fex-binfmt", REPO / "boot" / "fex-binfmt.initd", "default"),
+        ("etc/init.d/decky-loader", REPO / "boot" / "decky-loader.initd", "default"),
+        ("etc/init.d/armada-control", REPO / "boot" / "armada-control.initd", "default"),
+    )
+    for rel, source, level in pairs:
+        path = slot / rel
+        if path.read_bytes() != source.read_bytes():
+            die(f"{slot_name} {rel} does not match {source.name}")
+        if not os.access(path, os.X_OK):
+            die(f"{slot_name} {rel} is not executable")
+        link = slot / "etc" / "runlevels" / level / path.name
+        if not link.is_symlink() or os.readlink(link) != f"/etc/init.d/{path.name}":
+            die(f"{slot_name} {path.name} is not in the {level} runlevel")
+        if "systemctl" in path.read_text(encoding="utf-8") or "systemd" in path.read_text(encoding="utf-8"):
+            die(f"{slot_name} {path.name} names systemd")
+    for rel, source in (
+        ("usr/libexec/rp6-expand", REPO / "boot" / "rp6-expand"),
+        ("usr/libexec/rp6-decky", REPO / "boot" / "rp6-decky"),
+        ("usr/libexec/rp6-armada-control", REPO / "boot" / "rp6-armada-control"),
+        ("usr/libexec/rp6-online-bootstrap", REPO / "boot" / "rp6-online-bootstrap"),
+        ("usr/libexec/rp6-fetch-layers", REPO / "scripts" / "fetch_layers.py"),
+        ("usr/libexec/rp6-steam-shortcuts", REPO / "scripts" / "steam_shortcuts.py"),
+        ("etc/rp6-os/retroarch.cfg", REPO / "boot" / "retroarch.cfg"),
+        ("usr/share/doc/rp6-os/stack.txt", REPO / "boot" / "rp6-stack.txt"),
+    ):
+        path = slot / rel
+        if path.read_bytes() != source.read_bytes():
+            die(f"{slot_name} {rel} does not match the repo file")
+    if "FEX-x86_64" not in (slot / "etc/init.d/fex-binfmt").read_text(encoding="utf-8"):
+        die(f"{slot_name} binfmt service does not register FEX")
+    config = (slot / "etc/fex-emu/Config.json").read_text(encoding="utf-8")
+    if '"ThunkHostLibs": "1"' not in config or "libvulkan.so.1" not in config:
+        die(f"{slot_name} FEX config does not enable Turnip thunks")
+    user_config = slot / "home/gamer/.fex-emu/Config.json"
+    if user_config.read_text(encoding="utf-8") != config:
+        die(f"{slot_name} gamer FEX config does not match the system template")
+    sys.path.insert(0, str(REPO / "scripts"))
+    from steam_shortcuts import parse_vdf
+
+    seed = slot / "usr/share/rp6-os/shortcuts.vdf"
+    fields = parse_vdf(seed.read_bytes())
+    if fields.get("AppName") != "RetroArch" or fields.get("Exe") != '"/usr/bin/retroarch"':
+        die(f"{slot_name} RetroArch shortcut drifted")
+    plugins = slot / "home/gamer/homebrew/plugins"
+    for name in ("armada-control", "lsfg-vk", "optiscaler"):
+        if not (plugins / name / "plugin.json").is_file():
+            die(f"{slot_name} is missing the {name} Decky plugin")
+    for name in ("armada-store", "armada-emulation"):
+        if (plugins / name).exists():
+            die(f"{slot_name} installed {name}")
+    store = slot / "home/gamer/homebrew/settings/store.json"
+    if '"enabled": true' not in store.read_text(encoding="utf-8"):
+        die(f"{slot_name} Decky store is not enabled")
+    session = (slot / "usr/libexec/rp6-session-user").read_text(encoding="utf-8")
+    if "-steamos3 -steampal -steamdeck" not in session or "-cef-enable-remote-debugging" not in session:
+        die(f"{slot_name} Steam command is missing Deck flags or CEF debugging")
+    if "rp6-online-bootstrap" not in session or "/usr/bin/retroarch" not in session:
+        die(f"{slot_name} session has no online bootstrap or RetroArch fallback")
+    head = session.index("--backend headless")
+    if session.index("rp6-online-bootstrap") < session.index("exit $?", head):
+        die(f"{slot_name} online bootstrap runs on the QEMU path")
+
+
 def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: str) -> str:
     pin = (slot / "etc" / "rp6-os-stage-pin").read_text(encoding="utf-8")
     if "init=openrc\n" not in pin:
@@ -547,6 +629,7 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
     matched = [path for path in releases if path.name.endswith("-rp6os") and (path / "modules.dep").is_file()]
     if len(matched) != 1:
         die(f"{slot_name} module releases are {[path.name for path in releases]}")
+    check_gaming_stack(slot, slot_name)
     return sha256_file(openrc)
 
 

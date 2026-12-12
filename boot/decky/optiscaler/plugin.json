@@ -1,0 +1,10 @@
+{
+  "name": "OptiScaler",
+  "author": "rp6-os",
+  "api_version": 1,
+  "flags": [],
+  "publish": {
+    "description": "Stages the OptiScaler ARM64EC release. It is not injected into every Proton prefix.",
+    "tags": ["utility"]
+  }
+}

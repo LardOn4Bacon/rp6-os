@@ -1,0 +1,51 @@
+#!/sbin/openrc-run
+# Register the FEX binfmt lines the package installed.
+# FEX 2610's interpreter is /usr/bin/FEX. The registration text lives in
+# /usr/lib/binfmt.d and is written through the kernel's register node.
+# A kernel without binfmt_misc logs and continues. QEMU virt must
+# still reach the ready marker.
+
+description="Register FEX-Emu with binfmt_misc"
+
+depend() {
+	after localmount
+	before rp6-session
+}
+
+register_file() {
+	name=$1
+	file=/usr/lib/binfmt.d/${name}.conf
+	if [ ! -f "$file" ]; then
+		einfo "$file is absent"
+		return 0
+	fi
+	if [ -e "/proc/sys/fs/binfmt_misc/${name}" ]; then
+		return 0
+	fi
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		"" | "#"*) continue ;;
+		esac
+		printf '%s\n' "$line" >/proc/sys/fs/binfmt_misc/register || einfo "${name} registration failed"
+	done <"$file"
+}
+
+start() {
+	if [ ! -x /usr/bin/FEX ]; then
+		einfo "FEX is absent"
+		return 0
+	fi
+	if [ ! -d /proc/sys/fs/binfmt_misc ]; then
+		modprobe binfmt_misc >/dev/null 2>&1 || true
+	fi
+	if [ ! -e /proc/sys/fs/binfmt_misc/register ]; then
+		mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc >/dev/null 2>&1 || true
+	fi
+	if [ ! -w /proc/sys/fs/binfmt_misc/register ]; then
+		einfo "binfmt_misc is unavailable"
+		return 0
+	fi
+	register_file FEX-x86_64
+	register_file FEX-x86
+	return 0
+}

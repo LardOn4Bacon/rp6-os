@@ -3,7 +3,11 @@ name: binhost
 on:
   pull_request:
   push:
-    branches: [main]
+    # cursor/** matches kernel.yml and sd-image.yml. A push to that
+    # branch is what starts this job. Opening the pull request from an
+    # actions token does not, and the SD image then cannot see a
+    # same-commit package set.
+    branches: [main, "cursor/**"]
 
 permissions:
   contents: read

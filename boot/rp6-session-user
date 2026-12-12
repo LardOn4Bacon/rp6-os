@@ -271,19 +271,29 @@ if [ "$qemu" -eq 1 ]; then
 	exit $?
 fi
 
+# Device Vulkan ICD. The QEMU branch already exited and pinned lavapipe
+# itself. Turnip (freedreno) is the Adreno 740 device.
+for candidate in /usr/share/vulkan/icd.d/*turnip* /usr/share/vulkan/icd.d/*freedreno*; do
+	if [ -f "$candidate" ]; then
+		export VK_DRIVER_FILES="$candidate"
+		log "RP6OS_TURNIP_ICD=$candidate"
+		break
+	fi
+done
 maybe_wifi
 
 steam_root=${HOME}/.local/share/Steam
+online=0
 if [ ! -f "$steam_root/.rp6-steam-ready" ]; then
-	# A dead resolver used to run the bootstrap to its urlopen timeout
-	# and then exit before gamescope. Probe the Steam host first. A
-	# miss still starts the compositor. A hit may download the client;
-	# that download is allowed to finish.
+	# A dead resolver must not stall the compositor. The probe is a
+	# short TCP connect. The download, when the host answers, runs
+	# inside gamescope as rp6-online-bootstrap.
 	log "RP6OS_SESSION_BOOTSTRAP"
-	if ! timeout 8 python3 -c 'import socket; socket.create_connection(("client-update.fastly.steamstatic.com", 443), 5)' >/dev/null 2>&1; then
+	if timeout 8 python3 -c 'import socket; socket.create_connection(("client-update.fastly.steamstatic.com", 443), 5)' >/dev/null 2>&1; then
+		online=1
+		log "RP6OS_SESSION_ONLINE"
+	else
 		log "RP6OS_SESSION_OFFLINE"
-	elif ! run_logged /usr/libexec/rp6-steam-bootstrap; then
-		log "RP6OS_SESSION_BOOTSTRAP_FAIL"
 	fi
 fi
 
@@ -379,20 +389,117 @@ hold_gamescope() {
 	done
 }
 
-if [ -f "$steam_root/.rp6-steam-ready" ]; then
+# One Gamescope for the bootstrap client. Unlike hold_gamescope this
+# returns when the client writes /tmp/rp6-bootstrap.result, so the
+# session can start Steam or the offline client afterwards.
+run_nested() {
+	prepare_gamescope
+	log "RP6OS_SESSION_TRY=bootstrap"
+	rm -f /tmp/rp6-bootstrap.result
+	if [ -w "$session_log" ]; then
+		"$@" >>"$session_log" 2>&1 &
+	else
+		"$@" &
+	fi
+	pid=$!
+	ready=0
+	tick=0
+	while [ "$tick" -lt 90 ]; do
+		if [ -f /tmp/rp6-bootstrap.result ]; then
+			ready=1
+			break
+		fi
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid"
+			log "RP6OS_SESSION_BOOTSTRAP_EXIT status=$?"
+			return 0
+		fi
+		if [ -n "${XDG_RUNTIME_DIR:-}" ] && ls "$XDG_RUNTIME_DIR"/wayland-* >/dev/null 2>&1; then
+			ready=1
+			break
+		fi
+		sleep 1
+		tick=$((tick + 1))
+	done
+	if [ "$ready" -ne 1 ]; then
+		kill "$pid" 2>/dev/null || true
+		sleep 1
+		kill -9 "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+		log "RP6OS_SESSION_BOOTSTRAP_FAIL reason=no-display"
+		return 1
+	fi
+	tick=0
+	while [ "$tick" -lt 10800 ]; do
+		if [ -f /tmp/rp6-bootstrap.result ]; then
+			break
+		fi
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid"
+			break
+		fi
+		sleep 1
+		tick=$((tick + 1))
+	done
+	if kill -0 "$pid" 2>/dev/null; then
+		kill "$pid" 2>/dev/null || true
+		sleep 1
+		kill -9 "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+	fi
+	if [ "$tick" -ge 10800 ]; then
+		log "RP6OS_SESSION_BOOTSTRAP_FAIL reason=timeout"
+	fi
+	log "RP6OS_SESSION_BOOTSTRAP_DONE"
+	return 0
+}
+
+launch_steam() {
 	export PATH="${HOME}/.local/bin:${PATH}"
+	if [ -f "${HOME}/.config/lsfg-vk/enabled" ]; then
+		export ENABLE_RP6_LSFG=1
+	fi
+	if [ -x /usr/libexec/rp6-steam-shortcuts ]; then
+		/usr/libexec/rp6-steam-shortcuts --watch >>"$session_log" 2>&1 &
+	fi
 	log "RP6OS_SESSION_LAUNCH"
 	# shellcheck disable=SC2086
-	set -- gamescope $GS_PANEL -e -- steam -gamepadui
+	set -- gamescope $GS_PANEL -e -- steam -gamepadui -steamos3 -steampal -steamdeck -cef-enable-remote-debugging
 	log "RP6OS_SESSION_ARGV=$*"
 	hold_gamescope "$@"
+}
+
+launch_fallback() {
+	log "RP6OS_SESSION_LAUNCH"
+	if [ -x /usr/bin/retroarch ]; then
+		log "RP6OS_SESSION_PROOF reason=retroarch"
+		# shellcheck disable=SC2086
+		set -- gamescope $GS_PANEL -- /usr/bin/retroarch --config /etc/rp6-os/retroarch.cfg
+	else
+		log "RP6OS_SESSION_PROOF reason=no-steam"
+		# shellcheck disable=SC2086
+		set -- gamescope $GS_PANEL --expose-wayland -- /usr/libexec/rp6-turnip-proof
+	fi
+	log "RP6OS_SESSION_ARGV=$*"
+	hold_gamescope "$@"
+}
+
+if [ -f "$steam_root/.rp6-steam-ready" ]; then
+	launch_steam
 	exit 0
 fi
 
-log "RP6OS_SESSION_LAUNCH"
-log "RP6OS_SESSION_PROOF reason=no-steam"
-# shellcheck disable=SC2086
-set -- gamescope $GS_PANEL --expose-wayland -- /usr/libexec/rp6-turnip-proof
-log "RP6OS_SESSION_ARGV=$*"
-hold_gamescope "$@"
+if [ "$online" -eq 1 ]; then
+	log "RP6OS_SESSION_LAUNCH"
+	# shellcheck disable=SC2086
+	set -- gamescope $GS_PANEL -- /usr/libexec/rp6-online-bootstrap
+	log "RP6OS_SESSION_ARGV=$*"
+	run_nested "$@"
+	if [ -f "$steam_root/.rp6-steam-ready" ]; then
+		launch_steam
+		exit 0
+	fi
+fi
+
+launch_fallback
 exit 0
