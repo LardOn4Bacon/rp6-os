@@ -410,6 +410,26 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
         die(f"{slot_name} session does not need dbus and elogind")
     if "RP6OS_SESSION_FALLBACK" not in session_user:
         die(f"{slot_name} session has no fallback screen")
+    if "RP6OS_PIPEWIRE_START" not in session_user or "wireplumber" not in session_user:
+        die(f"{slot_name} session does not start pipewire and wireplumber")
+    if "pipewire-pulse.conf" not in session_user:
+        die(f"{slot_name} session does not start pipewire-pulse")
+    for binary in ("aplay", "amixer", "pipewire", "wireplumber", "pactl"):
+        path = slot / "usr" / "bin" / binary
+        if not path.is_file() or not os.access(path, os.X_OK):
+            die(f"{slot_name} is missing /usr/bin/{binary}")
+    wp = slot / "etc" / "wireplumber" / "wireplumber.conf.d" / "50-rp6-audio.conf"
+    if not wp.is_file() or "hardware.bluetooth = disabled" not in wp.read_text(encoding="utf-8"):
+        die(f"{slot_name} wireplumber profile still requires bluetooth")
+    topology = slot / "lib" / "firmware" / "qcom" / "sm8550" / "AYN-Odin2-tplg.bin"
+    if not topology.is_file() or topology.stat().st_size < 1024:
+        die(f"{slot_name} is missing the AYN-Odin2 audioreach topology")
+    ucm = slot / "usr" / "share" / "alsa" / "ucm2" / "conf.d" / "sm8550" / "AYN-Odin2.conf"
+    if not ucm.is_symlink() or os.readlink(ucm) != "../../RetroidPocket/SM8550/SM8550-RetroidPocket-I2S.conf":
+        die(f"{slot_name} UCM card link is not the Pocket 6 file")
+    hifi = slot / "usr" / "share" / "alsa" / "ucm2" / "RetroidPocket" / "SM8550" / "HiFi.conf"
+    if not hifi.is_file() or 'SectionDevice."Speaker"' not in hifi.read_text(encoding="utf-8"):
+        die(f"{slot_name} UCM file has no speaker device")
     if "timeout 20 rc-service elogind" not in (slot / "etc" / "init.d" / "rp6-session").read_text(encoding="utf-8"):
         die(f"{slot_name} session does not time out elogind")
     diag = slot / "etc" / "init.d" / "rp6-diag"
@@ -438,8 +458,13 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
     fw_helper = slot / "usr" / "libexec" / "rp6-firmware"
     if fw_helper.read_bytes() != (REPO / "boot" / "rp6-firmware").read_bytes():
         die(f"{slot_name} firmware helper does not match boot/rp6-firmware")
-    if "ro,noload" not in fw_helper.read_text(encoding="utf-8"):
+    fw_text = fw_helper.read_text(encoding="utf-8")
+    if "ro,noload" not in fw_text:
         die(f"{slot_name} firmware helper does not use ro,noload")
+    if "ro,norecovery" not in fw_text or "armada_root" not in fw_text:
+        die(f"{slot_name} firmware helper does not mount armada_root read-only")
+    if "snd-soc-aw88166" not in fw_text:
+        die(f"{slot_name} firmware helper does not modprobe the speaker amp")
     blacklist = slot / "etc" / "modprobe.d" / "rp6-remoteproc.conf"
     if not blacklist.is_file() or "blacklist qcom_q6v5_pas" not in blacklist.read_text(encoding="utf-8"):
         die(f"{slot_name} does not blacklist qcom_q6v5_pas")

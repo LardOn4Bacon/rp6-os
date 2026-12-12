@@ -1,0 +1,59 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+ASoC: aw88166: bind the awinic,aw88166 compatible
+
+v7.4-rc6 qcs8550-ayntec-common.dtsi puts the speaker amps on
+i2c_hub_2 at reg 0x34 and 0x35 with compatible "awinic,aw88166".
+The Pocket 6 dts only adds firmware-name on those nodes. The
+machine link "Primary MI2S Playback" points its codec DAIs at
+those two amps.
+
+The driver already matches the I2C id "aw88166", which is the
+alias of_i2c_get_board_info stores in the client name. The
+uevent for an OF device is the OF modalias, and this driver
+had no of_device_id, so udev never loaded snd-soc-aw88166.
+The sound card then stayed on deferred probe with
+"Primary MI2S Playback: codec dai not found".
+
+MODULE_DEVICE_TABLE(of) publishes the modalias. The I2C id
+table stays, so a client created with that name still binds.
+
+QEMU virt does not load qcs8550-retroidpocket-rp6.dtb, so this
+match is not exercised there.
+
+---
+ sound/soc/codecs/aw88166.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/sound/soc/codecs/aw88166.c b/sound/soc/codecs/aw88166.c
+--- a/sound/soc/codecs/aw88166.c
++++ b/sound/soc/codecs/aw88166.c
+@@ -12,6 +12,7 @@
+ #include <linux/firmware.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/of.h>
+ #include <linux/minmax.h>
+ #include <linux/regmap.h>
+ #include <sound/soc.h>
+@@ -1794,6 +1795,12 @@ static int aw88166_i2c_probe(struct i2c_client *i2c)
+ 			aw88166_dai, ARRAY_SIZE(aw88166_dai));
+ }
+ 
++static const struct of_device_id aw88166_of_match[] = {
++	{ .compatible = "awinic,aw88166" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, aw88166_of_match);
++
+ static const struct i2c_device_id aw88166_i2c_id[] = {
+ 	{ .name = AW88166_I2C_NAME },
+ 	{ }
+@@ -1803,6 +1810,7 @@ MODULE_DEVICE_TABLE(i2c, aw88166_i2c_id);
+ static struct i2c_driver aw88166_i2c_driver = {
+ 	.driver = {
+ 		.name = AW88166_I2C_NAME,
++		.of_match_table = aw88166_of_match,
+ 	},
+ 	.probe = aw88166_i2c_probe,
+ 	.id_table = aw88166_i2c_id,

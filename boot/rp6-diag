@@ -382,9 +382,9 @@ def uptime_seconds() -> float:
         return 0.0
 
 
-def command_output(cmd: list[str], limit: int = MAX_FILE) -> str:
+def command_output(cmd: list[str], limit: int = MAX_FILE, env: dict[str, str] | None = None) -> str:
     try:
-        proc = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=15)
+        proc = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=15, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"{cmd[0]}: {exc}\n"
     text = proc.stdout or ""
@@ -781,7 +781,32 @@ def log_openrc(root: Path, boot: Path, previous: dict[str, str]) -> dict[str, st
     return current
 
 
-AUDIO_NEEDLES = ("aw8", "apm", "sound", "sc8280xp", "mi2s")
+AUDIO_NEEDLES = (
+    "aw8",
+    "aw88166",
+    "apm",
+    "sound",
+    "sc8280xp",
+    "mi2s",
+    "soundwire",
+    "wcd938",
+    "gpr",
+    "tplg",
+    "audioreach",
+    "lpass",
+)
+AUDIO_MODULE_NEEDLES = (
+    "snd",
+    "soundwire",
+    "apr",
+    "wcd",
+    "aw88",
+    "lpass",
+    "q6",
+    "slim",
+    "i2c_",
+    "i2c-",
+)
 EXT4_SUMMARY_KEYS = (
     "Block count:",
     "Reserved block count:",
@@ -792,7 +817,21 @@ EXT4_SUMMARY_KEYS = (
 )
 
 
-def root_block_device() -> str:
+def findmnt_field(text: str) -> str:
+    """First useful line from `findmnt -n -o COLUMN`.
+
+    A missing column comes back as `findmnt: unknown column`. That is
+    not a device path.
+    """
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("findmnt"):
+            continue
+        return line.split()[0]
+    return ""
+
+
+def mounts_root_source() -> str:
     try:
         text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -802,6 +841,61 @@ def root_block_device() -> str:
         if len(fields) >= 2 and fields[1] == "/":
             return fields[0]
     return ""
+
+
+def device_from_majmin(majmin: str) -> str:
+    """Block device node for a findmnt MAJ:MIN value."""
+    if not re.fullmatch(r"\d+:\d+", majmin):
+        return ""
+    node = Path("/sys/dev/block") / majmin
+    try:
+        if not node.exists():
+            return ""
+        target = node.resolve()
+    except OSError:
+        return ""
+    candidate = Path("/dev") / target.name
+    try:
+        if candidate.exists():
+            return str(candidate)
+    except OSError:
+        return ""
+    return ""
+
+
+def choose_root_device(source: str, resolved: str, source_exists: bool) -> str:
+    """Prefer a real block node over the kernel's /dev/root placeholder."""
+    if source and source != "/dev/root" and source_exists:
+        return source
+    if resolved and resolved != "/dev/root":
+        return resolved
+    return source
+
+
+def root_block_device() -> str:
+    """Block device mounted on /.
+
+    findmnt -n -o SOURCE / is the source recorded in the mount table.
+    On this board that source is often the string /dev/root, which is
+    not a node dumpe2fs can open. findmnt -n -o MAJ:MIN / still names
+    the block device, and /sys/dev/block/<maj:min> points at its name
+    under /dev.
+    """
+    source = ""
+    if shutil.which("findmnt"):
+        source = findmnt_field(command_output(["findmnt", "-n", "-o", "SOURCE", "/"]))
+    if not source:
+        source = mounts_root_source()
+    resolved = ""
+    if shutil.which("findmnt"):
+        resolved = device_from_majmin(findmnt_field(command_output(["findmnt", "-n", "-o", "MAJ:MIN", "/"])))
+    exists = False
+    if source and source != "/dev/root":
+        try:
+            exists = Path(source).exists()
+        except OSError:
+            exists = False
+    return choose_root_device(source, resolved, exists)
 
 
 def ext4_summary_lines(text: str) -> str:
@@ -854,6 +948,66 @@ def audio_dmesg_lines(dmesg: str) -> str:
     return "\n".join(lines[-400:]) + "\n"
 
 
+def audio_lsmod_lines(text: str) -> str:
+    chosen = []
+    for raw in text.splitlines():
+        name = raw.split()[0] if raw.split() else ""
+        folded = name.casefold().replace("-", "_")
+        if any(needle in folded for needle in AUDIO_MODULE_NEEDLES):
+            chosen.append(raw)
+    if not chosen:
+        return "none\n"
+    return "\n".join(chosen) + "\n"
+
+
+def audio_lsmod_text() -> str:
+    text = command_output(["lsmod"])
+    if text.startswith("lsmod:"):
+        text = command_output(["cat", "/proc/modules"])
+    return audio_lsmod_lines(text)
+
+
+def gamer_runtime() -> str:
+    uid = ""
+    try:
+        passwd = Path("/etc/passwd").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        passwd = ""
+    for line in passwd.splitlines():
+        fields = line.split(":")
+        if fields and fields[0] == "gamer" and len(fields) > 2:
+            uid = fields[2]
+            break
+    if not uid:
+        return ""
+    runtime = Path("/run/user") / uid
+    try:
+        if runtime.is_dir():
+            return str(runtime)
+    except OSError:
+        return ""
+    return ""
+
+
+def pipewire_text() -> str:
+    """Session audio status. wpctl and pactl run against gamer's runtime."""
+    lines = []
+    runtime = gamer_runtime()
+    env = os.environ.copy()
+    if runtime:
+        env["XDG_RUNTIME_DIR"] = runtime
+        lines.append(f"XDG_RUNTIME_DIR={runtime}\n")
+    else:
+        lines.append("XDG_RUNTIME_DIR=absent\n")
+    for cmd in (["wpctl", "status"], ["pactl", "info"]):
+        if shutil.which(cmd[0]) is None:
+            lines.append(f"{cmd[0]}: absent\n")
+            continue
+        lines.append(" ".join(cmd) + "\n")
+        lines.append(command_output(cmd, env=env))
+    return "".join(lines)
+
+
 def audio_text(dmesg: str) -> str:
     path = Path("/proc/asound/cards")
     if path.is_file():
@@ -865,7 +1019,18 @@ def audio_text(dmesg: str) -> str:
         cards = "/proc/asound/cards: absent\n"
     if cards and not cards.endswith("\n"):
         cards += "\n"
-    return "asound cards\n" + cards + "audio dmesg\n" + audio_dmesg_lines(dmesg)
+    return (
+        "asound cards\n"
+        + cards
+        + "aplay -l\n"
+        + command_output(["aplay", "-l"])
+        + "lsmod audio\n"
+        + audio_lsmod_text()
+        + "pipewire\n"
+        + pipewire_text()
+        + "audio dmesg\n"
+        + audio_dmesg_lines(dmesg)
+    )
 
 
 def hardware_snapshot(root: Path, boot: Path, slot: str) -> None:
@@ -1488,6 +1653,22 @@ def self_test() -> None:
     cards = audio_text("aw883xx probe\n")
     if not cards.startswith("asound cards\n") or "audio dmesg\n" not in cards or "aw883xx probe" not in cards:
         raise SystemExit(f"audio log drifted\n{cards[:300]}")
+    for header in ("aplay -l\n", "lsmod audio\n", "pipewire\n", "wpctl"):
+        if header not in cards:
+            raise SystemExit(f"audio log missing {header!r}\n{cards[:500]}")
+    listed = audio_lsmod_lines("snd_soc_aw88166 16384 0\ni2c_qcom_geni 4096 1\nmmc_block 1 0\n")
+    if "snd_soc_aw88166" not in listed or "i2c_qcom_geni" not in listed or "mmc_block" in listed:
+        raise SystemExit(f"audio lsmod filter drifted\n{listed}")
+    if findmnt_field("findmnt: unknown column: PARTUUID\n") != "":
+        raise SystemExit("findmnt errors were treated as a device")
+    if findmnt_field("/dev/mmcblk1p2\n") != "/dev/mmcblk1p2":
+        raise SystemExit("findmnt source parse drifted")
+    if choose_root_device("/dev/root", "/dev/mmcblk1p2", False) != "/dev/mmcblk1p2":
+        raise SystemExit("dumpe2fs would still open /dev/root")
+    if choose_root_device("/dev/mmcblk1p2", "", True) != "/dev/mmcblk1p2":
+        raise SystemExit("an existing root node was replaced")
+    if device_from_majmin("not-a-device") != "":
+        raise SystemExit("maj:min parse accepted garbage")
     print("self-test ok", flush=True)
 
 

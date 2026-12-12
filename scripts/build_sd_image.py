@@ -497,6 +497,9 @@ def assemble(work: Path, layout: dict[str, str], inputs: dict[str, str]) -> None
     from install_device_packages import install as install_device_packages
 
     install_device_packages(root, Path(binhost_dir))
+    from install_audio_conf import install as install_audio_conf
+
+    install_audio_conf(root, work / "audio-cache")
     cleanup_build_debris(root)
     portage_omitted = omit_portage_tree(root)
     print(f"omitted portage tree bytes={portage_omitted}", flush=True)
@@ -987,6 +990,9 @@ def self_test() -> None:
     proc = subprocess.run([sys.executable, str(REPO / "scripts" / "install_firmware.py"), "--self-test"], check=False)
     if proc.returncode != 0:
         die("install_firmware self-test failed")
+    proc = subprocess.run([sys.executable, str(REPO / "scripts" / "install_audio_conf.py"), "--self-test"], check=False)
+    if proc.returncode != 0:
+        die("install_audio_conf self-test failed")
     print("self-test ok", flush=True)
 
 

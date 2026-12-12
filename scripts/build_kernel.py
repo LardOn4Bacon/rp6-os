@@ -31,6 +31,7 @@ PATCHES = (
     REPO / "kernel" / "patches" / "0002-drm-panel-visionox-vtdr6130-rp6-rails.patch",
     REPO / "kernel" / "patches" / "0003-input-rsinput-gamepad.patch",
     REPO / "kernel" / "patches" / "0004-arm64-dts-qcom-rp6-uart-gamepad.patch",
+    REPO / "kernel" / "patches" / "0005-ASoC-aw88166-match-awinic-compatible.patch",
 )
 PIN_KEYS = (
     "KERNEL_TREE",
@@ -101,6 +102,21 @@ CONTRACT = {
     "CONFIG_QCOM_PMIC_GLINK": "m",
     "CONFIG_BATTERY_QCOM_BATTMGR": "m",
     "CONFIG_QCOM_Q6V5_PAS": "m",
+    "CONFIG_SND": "m",
+    "CONFIG_SND_SOC": "m",
+    "CONFIG_SND_SOC_QCOM": "m",
+    "CONFIG_SND_SOC_SC8280XP": "m",
+    "CONFIG_SND_SOC_QDSP6": "m",
+    "CONFIG_SND_SOC_WCD938X_SDW": "m",
+    "CONFIG_SND_SOC_AW88166": "m",
+    "CONFIG_SND_SOC_AW88395": "off",
+    "CONFIG_SND_SOC_LPASS_RX_MACRO": "m",
+    "CONFIG_SND_SOC_LPASS_TX_MACRO": "m",
+    "CONFIG_SND_SOC_LPASS_VA_MACRO": "m",
+    "CONFIG_SND_SOC_LPASS_WSA_MACRO": "m",
+    "CONFIG_SOUNDWIRE": "m",
+    "CONFIG_SOUNDWIRE_QCOM": "m",
+    "CONFIG_BTRFS_FS": "m",
     "CONFIG_INPUT_EVDEV": "y",
     "CONFIG_INPUT_UINPUT": "y",
     "CONFIG_INPUT_JOYSTICK": "y",
@@ -148,6 +164,7 @@ MODULE_NAMES = (
     "edt-ft5x06.ko",
     "qcom_q6v5_pas.ko",
     "qcom_battmgr.ko",
+    "snd-soc-aw88166.ko",
 )
 DTB_NEEDLES = (
     b"retroidpocket,rp6-panel",
@@ -185,6 +202,11 @@ PATCH_ORIGINS = (
         "kernel/patches/0004-arm64-dts-qcom-rp6-uart-gamepad.patch",
         "uart15 gamepad node from Retroid qcs8550-retroidpocket-common.dtsi "
         "plus axis-range 1024 from the RP6 dts, same commit",
+    ),
+    (
+        "kernel/patches/0005-ASoC-aw88166-match-awinic-compatible.patch",
+        "of_device_id for awinic,aw88166 so udev loads snd-soc-aw88166; "
+        "the I2C id table in v7.4-rc6 is unchanged",
     ),
 )
 
@@ -722,6 +744,19 @@ def self_test() -> None:
         die("fragment enables LMH, which sm8550.dtsi does not describe")
     if "CONFIG_EROFS_FS=y" not in fragment:
         die("fragment does not build erofs in")
+    if "CONFIG_BTRFS_FS=m" not in fragment:
+        die("fragment does not build btrfs as a module")
+    if "CONFIG_SND_SOC_AW88166=m" not in fragment:
+        die("fragment does not build the AW88166 speaker amp")
+    if "CONFIG_SND_SOC_AW88395=m" in fragment or "CONFIG_SND_SOC_AW88395=y" in fragment:
+        die("fragment builds the AW88395 driver; the DT compatible is awinic,aw88166")
+    if "CONFIG_SND_SOC_SC8280XP=m" not in fragment or "CONFIG_SOUNDWIRE_QCOM=m" not in fragment:
+        die("fragment does not pin the SM8550 sound card and SoundWire")
+    amp = PATCHES[4].read_text(encoding="utf-8")
+    if 'compatible = "awinic,aw88166"' not in amp or "of_match_table" not in amp:
+        die("aw88166 patch does not match awinic,aw88166")
+    if "snd-soc-aw88166.ko" not in MODULE_NAMES:
+        die("kernel build does not assert snd-soc-aw88166.ko")
     for pinned in (
         "CONFIG_QCOM_Q6V5_PAS=m",
         "CONFIG_QCOM_APR=m",

@@ -136,12 +136,16 @@ CONFIG_SENSORS_PWM_FAN=m
 # UFS firmware partitions on this SoC can be erofs or squashfs as well
 # as ext4 and vfat. erofs is off in arm64 defconfig. squashfs is y, and
 # its lz4/xz decompressors are not. rp6-firmware mounts them read-only.
+# btrfs is the filesystem an Armada root uses. The helper mounts that
+# partition read-only with norecovery, and only when the GPT name is
+# armada_root. defconfig already builds it as a module.
 CONFIG_EROFS_FS=y
 CONFIG_EROFS_FS_ZIP=y
 CONFIG_SQUASHFS=y
 CONFIG_SQUASHFS_ZLIB=y
 CONFIG_SQUASHFS_LZ4=y
 CONFIG_SQUASHFS_XZ=y
+CONFIG_BTRFS_FS=m
 
 # ADSP and CDSP remoteproc. qcom_q6v5_pas stays a module: udev is
 # blacklisted until rp6-firmware has the signed blobs on the SD card
@@ -158,5 +162,30 @@ CONFIG_RPMSG_QCOM_SMD=y
 CONFIG_QCOM_PMIC_GLINK=m
 CONFIG_BATTERY_QCOM_BATTMGR=m
 CONFIG_QCOM_Q6V5_PAS=m
+
+# Pocket 6 speakers are the two awinic,aw88166 amps on i2c_hub_2
+# (reg 0x34 and 0x35) in qcs8550-ayntec-common.dtsi. The sound card
+# link "Primary MI2S Playback" uses those DAIs. The machine driver is
+# snd-soc-sc8280xp (compatible qcom,sm8550-sndcard). Headset audio is
+# wcd938x on SoundWire, already selected via SND_SOC_SC7280 in
+# defconfig; it is pinned here so a later defconfig cannot drop it.
+# SND_SOC_AW88166 selects SND_SOC_AW88395_LIB. The separate AW88395
+# codec driver matches awinic,aw88395, which this board does not use,
+# so that symbol stays off.
+# Q6APM loads qcom/<driver_name>/<card name>-tplg.bin. driver_name is
+# sm8550 and the card name is the DT model string AYN-Odin2.
+CONFIG_SND=m
+CONFIG_SND_SOC=m
+CONFIG_SND_SOC_QCOM=m
+CONFIG_SND_SOC_SC8280XP=m
+CONFIG_SND_SOC_QDSP6=m
+CONFIG_SND_SOC_WCD938X_SDW=m
+CONFIG_SND_SOC_AW88166=m
+CONFIG_SND_SOC_LPASS_RX_MACRO=m
+CONFIG_SND_SOC_LPASS_TX_MACRO=m
+CONFIG_SND_SOC_LPASS_VA_MACRO=m
+CONFIG_SND_SOC_LPASS_WSA_MACRO=m
+CONFIG_SOUNDWIRE=m
+CONFIG_SOUNDWIRE_QCOM=m
 
 # Binhost CFLAGS are not applied here. The kernel build uses its own flags.

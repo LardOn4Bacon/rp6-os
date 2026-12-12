@@ -99,6 +99,31 @@ def quiet_tty1(root: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+# Gentoo's sound-server USE installs a WirePlumber profile that marks
+# BlueZ required. This image does not install BlueZ. Audio stays
+# required and Bluetooth stays disabled so wireplumber can run.
+WIREPLUMBER_PROFILE = """\
+wireplumber.profiles = {
+  main = {
+    hardware.audio = required
+    hardware.bluetooth = disabled
+  }
+}
+"""
+
+
+def install_wireplumber_profile(root: Path) -> None:
+    directory = root / "etc" / "wireplumber" / "wireplumber.conf.d"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "50-rp6-audio.conf"
+    path.write_text(WIREPLUMBER_PROFILE, encoding="utf-8")
+    path.chmod(0o644)
+    gentoo = directory / "gentoo-sound-server-enable-audio-bluetooth.conf"
+    if gentoo.is_file():
+        gentoo.write_text(WIREPLUMBER_PROFILE, encoding="utf-8")
+        gentoo.chmod(0o644)
+
+
 def install_files(root: Path) -> None:
     libexec = root / "usr" / "libexec"
     libexec.mkdir(parents=True, exist_ok=True)
@@ -145,6 +170,7 @@ def install_files(root: Path) -> None:
     blacklist.write_bytes((REPO / "boot" / "rp6-remoteproc.conf").read_bytes())
     blacklist.chmod(0o644)
     quiet_tty1(root)
+    install_wireplumber_profile(root)
 
 
 def ensure_gamer(root: Path) -> None:
@@ -197,6 +223,10 @@ def self_test() -> None:
         die(f"rc.conf left a commented override\n{got}")
     if 'rc_parallel="NO"' not in got:
         die(f"rc.conf dropped an unrelated line\n{got}")
+    if "hardware.bluetooth = disabled" not in WIREPLUMBER_PROFILE:
+        die("wireplumber profile still requires bluetooth")
+    if "hardware.audio = required" not in WIREPLUMBER_PROFILE:
+        die("wireplumber profile does not require audio")
     proof = REPO / "boot" / "rp6-turnip-proof"
     if not proof.is_file():
         die("boot/rp6-turnip-proof is missing")
