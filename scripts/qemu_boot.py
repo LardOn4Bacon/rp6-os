@@ -645,6 +645,9 @@ def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str
         audio = (boot / "audio.txt").read_text(encoding="utf-8", errors="replace")
         if "asound" not in audio or "audio dmesg" not in audio:
             die(f"slot {slot} audio log drifted\n{audio[:300]}")
+        for header in ("aplay -l", "lsmod audio", "pipewire", "wpctl"):
+            if header not in audio:
+                die(f"slot {slot} audio log missing {header}\n{audio[:400]}")
         total = 0
         for path in root.rglob("*"):
             if path.is_file():

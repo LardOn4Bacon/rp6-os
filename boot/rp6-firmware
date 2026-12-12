@@ -11,7 +11,10 @@ SCSI disk driver (sd), not the host. The host's proc_name is ufshcd,
 or an ancestor driver's name contains ufshcd (ufshcd-qcom). The SD
 card is mmcblk and is never mounted here. Mount options come from
 mount_options() and always start with ro. ext4 uses ro,noload so a
-journal is not replayed. vfat, erofs, and squashfs use ro.
+journal is not replayed. btrfs uses ro,norecovery so the log is not
+replayed. vfat, erofs, and squashfs use ro. The GPT name armada_root
+is the only btrfs partition this opens, and the walk stays under
+firmware directories so a full OS tree is not scanned.
 
 The 590d1d1 card logged "no ufshcd firmware partition" on a machine
 whose dmesg showed ufshcd disks sda through sdf. That build matched
@@ -65,6 +68,7 @@ PART_ALLOW = frozenset(
         "vendor_dlkm_a",
         "vendor_dlkm_b",
         "persist",
+        "armada_root",
     }
 )
 # Directories Android and Qualcomm images use for these files. find
@@ -87,6 +91,18 @@ COPY_AS = {
     "cdsp_dtb.mbn": "cdsp_dtb.mbn",
     "aw883xx_acf.bin": "aw883xx_acf.bin",
 }
+# Kernel q6apm asks for qcom/sm8550/<card name>-tplg.bin. The card
+# name is the sound node's model, "AYN-Odin2". The published topology
+# build names the same graph SM8550-RetroidPocket-I2S-tplg.bin. Either
+# file is copied to the name the kernel requests when that name is
+# still missing. The image build installs AYN-Odin2-tplg.bin, and a
+# present file is not replaced.
+TOPOLOGY_NAMES = (
+    "AYN-Odin2-tplg.bin",
+    "SM8550-RetroidPocket-I2S-tplg.bin",
+)
+KERNEL_TOPOLOGY = "AYN-Odin2-tplg.bin"
+FIRMWARE_ROOT = Path("/lib/firmware")
 SPLIT_STEMS = ("adsp", "adsp_dtb", "cdsp", "cdsp_dtb")
 SKIP_DISK_DIRS = frozenset(
     {
@@ -115,6 +131,7 @@ def mount_options(fstype: str) -> str:
         "squashfs": "ro",
         "vfat": "ro",
         "exfat": "ro",
+        "btrfs": "ro,norecovery",
     }
     if fstype not in table:
         raise RuntimeError(f"refusing fstype {fstype}")
@@ -485,13 +502,42 @@ def squash_mounted(by_name: dict[str, Path], dest: Path, notes: list[str]) -> No
         notes.append(f"{stem}.mbn squashed bytes={len(image)} parts={len(parts)} stored=mbn-only")
 
 
+def topology_path(dest: Path, name: str = KERNEL_TOPOLOGY) -> Path:
+    """Where the audioreach topology is stored.
+
+    Production dest is the Pocket 6 firmware directory. The kernel
+    looks one directory pair above that, under qcom/sm8550/. A unit
+    test passes a private directory and the file stays inside it.
+    """
+    if dest == DEST_ROOT:
+        return FIRMWARE_ROOT / "qcom" / "sm8550" / name
+    return dest / name
+
+
+def search_roots(tree: Path, partname: str) -> list[Path]:
+    """Directories find is allowed to walk.
+
+    Firmware partitions are small. armada_root is a whole OS tree, so
+    the walk stays under the firmware prefixes and never scans the
+    rest of that filesystem.
+    """
+    if partname.casefold() != "armada_root":
+        return [tree]
+    roots: list[Path] = []
+    for prefix in SEARCH_PREFIXES:
+        path = tree / prefix
+        if path.is_dir():
+            roots.append(path)
+    return roots
+
+
 def harvest(tree: Path, notes: list[str], dest: Path = DEST_ROOT) -> None:
     """Copy whole files and squash splits in memory.
 
     stem.mdt and stem.bNN stay on the read-only mount. They are not
     written under `dest`.
     """
-    wanted = list(COPY_AS)
+    wanted = list(COPY_AS) + list(TOPOLOGY_NAMES)
     for stem in SPLIT_STEMS:
         wanted.append(stem + ".mdt")
         wanted.append(stem + ".b*")
@@ -504,8 +550,9 @@ def harvest(tree: Path, notes: list[str], dest: Path = DEST_ROOT) -> None:
     by_name: dict[str, Path] = {}
     for raw in (proc.stdout or "").splitlines():
         path = Path(raw.strip())
-        if path.name not in by_name:
-            by_name[path.name] = path
+        if not path.name or path.name in by_name:
+            continue
+        by_name[path.name] = path
     for name, dest_name in COPY_AS.items():
         src = by_name.get(name)
         if src is None:
@@ -515,6 +562,11 @@ def harvest(tree: Path, notes: list[str], dest: Path = DEST_ROOT) -> None:
             notes.append(f"{dest_name} present, copy skipped")
             continue
         notes.append(copy_file(src, target, tree))
+    kernel_tplg = topology_path(dest)
+    if not nonzero_file(kernel_tplg):
+        src = by_name.get(KERNEL_TOPOLOGY) or by_name.get("SM8550-RetroidPocket-I2S-tplg.bin")
+        if src is not None:
+            notes.append(copy_file(src, kernel_tplg, tree))
     squash_mounted(by_name, dest, notes)
 
 
@@ -751,6 +803,13 @@ def kick_adsp() -> list[str]:
     proc = run_timeout(["modprobe", "qcom_q6v5_pas"], 15)
     detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
     notes.append(f"modprobe qcom_q6v5_pas rc={proc.returncode} {detail[:180]}".rstrip())
+    # The amp's OF modalias loads it from udev. Modprobe as well so a
+    # deferred Primary MI2S probe does not wait on that uevent. The
+    # module is absent on a kernel built before this pin; that is logged
+    # and does not skip the ADSP.
+    proc = run_timeout(["modprobe", "snd-soc-aw88166"], 15)
+    detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
+    notes.append(f"modprobe snd-soc-aw88166 rc={proc.returncode} {detail[:180]}".rstrip())
     remote = Path("/sys/class/remoteproc")
     if not remote.is_dir():
         notes.append("remoteproc class absent")
@@ -850,7 +909,11 @@ def copy_from_ufs(
             continue
         _mounted.append(target)
         try:
-            harvest(target, notes)
+            roots = search_roots(target, label)
+            if not roots:
+                notes.append(f"{label}: no firmware prefix")
+            for root in roots:
+                harvest(root, notes)
         finally:
             umount(target)
         notes.append(f"umount {label}")
@@ -943,6 +1006,7 @@ def _fake_sys(base: Path) -> None:
         "sda5": "userdata",
         "sda6": "super",
         "sda7": "persist",
+        "sda8": "ARMADA_ROOT",
     }
     for node, label in parts.items():
         _write(base / "block/sda" / node / "uevent", f"PARTNAME={label}\nMAJOR=8\n")
@@ -981,7 +1045,7 @@ def self_test() -> None:
         raise SystemExit("erofs mount is not ro")
     if mount_options("squashfs") != "ro":
         raise SystemExit("squashfs mount is not ro")
-    for fstype in ("ext2", "ext3", "ext4", "f2fs", "erofs", "squashfs", "vfat", "exfat"):
+    for fstype in ("ext2", "ext3", "ext4", "f2fs", "erofs", "squashfs", "vfat", "exfat", "btrfs"):
         opts = mount_options(fstype)
         argv = mount_argv("/dev/sda1", Path("/run/rp6-firmware/x"), fstype)
         if argv[argv.index("-o") + 1] != opts:
@@ -990,8 +1054,10 @@ def self_test() -> None:
             raise SystemExit(f"{fstype} options are {opts}")
         if "rw" in argv or "defaults" in argv:
             raise SystemExit(f"mount argv is not read-only: {argv}")
+    if mount_options("btrfs") != "ro,norecovery":
+        raise SystemExit("btrfs mount is not ro,norecovery")
     try:
-        mount_options("btrfs")
+        mount_options("ntfs")
     except RuntimeError:
         pass
     else:
@@ -1000,7 +1066,7 @@ def self_test() -> None:
         raise SystemExit("ufs driver match drifted")
     if driver_is_ufs("sd") or driver_is_ufs("virtio_blk") or driver_is_ufs("mmcblk") or driver_is_ufs("usb-storage"):
         raise SystemExit("non-ufs driver matched ufshcd")
-    for name in ("modem_a", "dsp_a", "dsp_b", "bluetooth_a", "bluetooth_b", "vendor_a", "persist"):
+    for name in ("modem_a", "dsp_a", "dsp_b", "bluetooth_a", "bluetooth_b", "vendor_a", "persist", "ARMADA_ROOT"):
         if not part_allowed(name):
             raise SystemExit(f"{name} fell off the allow-list")
     for name in ("userdata", "super", "system_a", "boot_a"):
@@ -1028,6 +1094,7 @@ def self_test() -> None:
                 "/dev/sda3": "erofs",
                 "/dev/sda4": "squashfs",
                 "/dev/sda7": "ext4",
+                "/dev/sda8": "btrfs",
             }.get(device, "")
 
         report, rows = scan_block(base / "block")
@@ -1035,7 +1102,7 @@ def self_test() -> None:
         nodes = {row["node"] for row in rows}
         if disks != {"sda"}:
             raise SystemExit(f"ufs scan touched {sorted(disks)} report={report}")
-        if nodes != {"sda1", "sda2", "sda3", "sda4", "sda5", "sda6", "sda7"}:
+        if nodes != {"sda1", "sda2", "sda3", "sda4", "sda5", "sda6", "sda7", "sda8"}:
             raise SystemExit(f"partition map drifted: {sorted(nodes)}")
         if "host=ufshcd" not in report or "sdb driver=virtio_blk host=-" not in report:
             raise SystemExit(f"driver report drifted: {report}")
@@ -1045,7 +1112,7 @@ def self_test() -> None:
         if any(not device.startswith("/dev/sda") for device in calls):
             raise SystemExit(f"blkid ran on a non-ufshcd disk: {calls}")
         chosen = [row["device"] for row in rows if part_allowed(row["partname"])]
-        if chosen != ["/dev/sda1", "/dev/sda2", "/dev/sda3", "/dev/sda4", "/dev/sda7"]:
+        if chosen != ["/dev/sda1", "/dev/sda2", "/dev/sda3", "/dev/sda4", "/dev/sda7", "/dev/sda8"]:
             raise SystemExit(f"mount plan drifted: {chosen}")
         if "/dev/sda5" in chosen or "/dev/sda6" in chosen:
             raise SystemExit("userdata or super would be mounted")
@@ -1057,6 +1124,7 @@ def self_test() -> None:
             "sda4 PARTNAME=vendor_a TYPE=squashfs",
             "sda5 PARTNAME=userdata TYPE=none",
             "sda7 PARTNAME=persist TYPE=ext4",
+            "sda8 PARTNAME=ARMADA_ROOT TYPE=btrfs",
         ):
             if needle not in log:
                 raise SystemExit(f"partition log missing {needle}\n{log}")
@@ -1072,6 +1140,28 @@ def self_test() -> None:
         raise SystemExit("kick_adsp is not in main_copy's finally block")
     if "ufs_harvest_needed" not in main_body or "cleanup_stale" not in main_body:
         raise SystemExit("main_copy does not skip or clean a finished harvest")
+    if "snd-soc-aw88166" not in Path(__file__).read_text(encoding="utf-8").split("def kick_adsp", 1)[1].split("\ndef ", 1)[0]:
+        raise SystemExit("kick_adsp does not modprobe the speaker amp")
+    armada = Path(tempfile.mkdtemp(prefix="rp6-armada-"))
+    try:
+        (armada / "usr" / "bin").mkdir(parents=True)
+        (armada / "usr" / "bin" / "secret").write_bytes(b"nope")
+        fw = armada / "usr" / "lib" / "firmware"
+        fw.mkdir(parents=True)
+        (fw / "aw883xx_acf.bin").write_bytes(b"cal")
+        roots = search_roots(armada, "ARMADA_ROOT")
+        if roots != [fw]:
+            raise SystemExit(f"armada walk is not limited to firmware prefixes: {roots}")
+        if search_roots(armada, "vendor_a") != [armada]:
+            raise SystemExit("vendor walk was narrowed")
+        empty = Path(tempfile.mkdtemp(prefix="rp6-armada-empty-"))
+        try:
+            if search_roots(empty, "armada_root"):
+                raise SystemExit("armada root without a firmware prefix would be walked")
+        finally:
+            shutil.rmtree(empty)
+    finally:
+        shutil.rmtree(armada)
     print("self-test ok", flush=True)
 
 
@@ -1238,6 +1328,7 @@ def _self_test_memory_squash() -> None:
         (tree / "adsp_dtb.b02").write_bytes(parts[2])
         (tree / "adsp_dtb.b04").write_bytes(parts[4])
         (tree / "aw883xx_acf.bin").write_bytes(b"amp-cal")
+        (tree / "SM8550-RetroidPocket-I2S-tplg.bin").write_bytes(b"tplg-graph")
         (tree / "cdsp.mbn").write_bytes(image)
         dest = base / "dest"
         dest.mkdir()
@@ -1294,6 +1385,10 @@ def _self_test_memory_squash() -> None:
             raise SystemExit(f"in-memory adsp_dtb squash mismatch\n{notes}")
         if (dest / "aw883xx_acf.bin").read_bytes() != b"amp-cal":
             raise SystemExit("whole-file copy missed aw883xx_acf.bin")
+        if (dest / "AYN-Odin2-tplg.bin").read_bytes() != b"tplg-graph":
+            raise SystemExit("topology alias missed AYN-Odin2-tplg.bin")
+        if topology_path(DEST_ROOT) != Path("/lib/firmware/qcom/sm8550/AYN-Odin2-tplg.bin"):
+            raise SystemExit("kernel topology path drifted")
         if (dest / "cdsp.mbn").read_bytes() != image:
             raise SystemExit("whole-file copy missed cdsp.mbn")
         if not any("stored=mbn-only" in line for line in notes):

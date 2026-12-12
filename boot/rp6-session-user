@@ -112,6 +112,92 @@ log "RP6OS_SESSION_USER=$(id -un)"
 log "RP6OS_SESSION_SEAT=${XDG_SEAT:-none}"
 log "RP6OS_SESSION_RUNTIME=${XDG_RUNTIME_DIR:-none}"
 
+# elogind's PAM module usually sets XDG_RUNTIME_DIR. su on QEMU virt
+# does not. PipeWire's socket lives in that directory. A missing
+# session bus is started here because WirePlumber talks to it and
+# OpenRC user services are left off (rc_autostart_user=NO).
+ensure_runtime() {
+	if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "${XDG_RUNTIME_DIR}" ]; then
+		return 0
+	fi
+	if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+		mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+		if [ -d "${XDG_RUNTIME_DIR}" ]; then
+			chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+			return 0
+		fi
+	fi
+	export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+	mkdir -p "$XDG_RUNTIME_DIR"
+	chmod 700 "$XDG_RUNTIME_DIR"
+}
+
+ensure_session_bus() {
+	if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+		return 0
+	fi
+	if [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+		export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+		return 0
+	fi
+	if ! command -v dbus-daemon >/dev/null 2>&1; then
+		log "RP6OS_SESSION_BUS=absent"
+		return 0
+	fi
+	bus_out=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null || true)
+	bus_addr=$(printf '%s\n' "$bus_out" | head -n 1)
+	case "$bus_addr" in
+		unix:*)
+			export DBUS_SESSION_BUS_ADDRESS="$bus_addr"
+			log "RP6OS_SESSION_BUS=started"
+			;;
+		*)
+			log "RP6OS_SESSION_BUS=fail"
+			;;
+	esac
+}
+
+# pipewire, pipewire -c pipewire-pulse.conf, and wireplumber. All three
+# stay in the background. gentoo-pipewire-launcher execs wireplumber,
+# which would replace this script and never reach gamescope.
+start_audio() {
+	ensure_runtime
+	ensure_session_bus
+	if [ ! -x /usr/bin/pipewire ]; then
+		log "RP6OS_PIPEWIRE_DEFERRED reason=no-pipewire"
+		return 0
+	fi
+	audio_log=/dev/null
+	if [ -w "$session_log" ]; then
+		audio_log=$session_log
+	fi
+	log "RP6OS_PIPEWIRE_START runtime=${XDG_RUNTIME_DIR}"
+	/usr/bin/pipewire >>"$audio_log" 2>&1 &
+	if [ -f /usr/share/pipewire/pipewire-pulse.conf ]; then
+		/usr/bin/pipewire -c pipewire-pulse.conf >>"$audio_log" 2>&1 &
+	else
+		log "RP6OS_PIPEWIRE_PULSE=absent"
+	fi
+	if [ -x /usr/bin/wireplumber ]; then
+		/usr/bin/wireplumber >>"$audio_log" 2>&1 &
+	else
+		log "RP6OS_WIREPLUMBER_DEFERRED reason=no-wireplumber"
+	fi
+	sock="${XDG_RUNTIME_DIR}/pipewire-0"
+	n=0
+	while [ "$n" -lt 50 ]; do
+		if [ -S "$sock" ]; then
+			log "RP6OS_PIPEWIRE_UP"
+			return 0
+		fi
+		n=$((n + 1))
+		sleep 0.1
+	done
+	log "RP6OS_PIPEWIRE_FAIL socket=$sock"
+}
+
+start_audio
+
 if [ "$qemu" -eq 1 ]; then
 	icd=""
 	for candidate in /usr/share/vulkan/icd.d/lvp_icd.*.json; do

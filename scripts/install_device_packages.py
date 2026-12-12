@@ -5,7 +5,8 @@ The binhost workflow builds the packages. The SD image used to ship the
 stage root only, so /usr/bin/gamescope was absent and rp6-session logged
 RP6OS_SESSION_DEFERRED reason=no-gamescope. This installs the device
 atoms with emerge -G from that binhost: Mesa (Turnip / freedreno),
-dbus, elogind, pambase, and gamescope, plus the runtime dependencies those
+dbus, elogind, pambase, and gamescope, plus ALSA utilities, ALSA UCM
+configs, PipeWire, and WirePlumber, and the runtime dependencies those
 binpkgs pull. FEX is not installed. The QEMU lavapipe Mesa is not
 installed. The compiler is masked so a missing binpkg fails instead of
 compiling.
@@ -45,6 +46,10 @@ DEVICE_KEYS = (
     "ELOGIND_ATOM",
     "PAMBASE_ATOM",
     "GAMESCOPE_ATOM",
+    "ALSA_UTILS_ATOM",
+    "ALSA_UCM_ATOM",
+    "PIPEWIRE_ATOM",
+    "WIREPLUMBER_ATOM",
 )
 
 
@@ -164,6 +169,16 @@ def install(root: Path, binhost: Path) -> None:
             die("sys-apps/dbus did not install /usr/bin/dbus-daemon")
         if not (root / "etc" / "init.d" / "dbus").is_file():
             die("sys-apps/dbus did not install /etc/init.d/dbus")
+        for binary in ("aplay", "amixer", "pipewire", "wireplumber", "pactl", "alsatplg"):
+            path = root / "usr" / "bin" / binary
+            if not path.is_file() or not os.access(path, os.X_OK):
+                die(f"{binary} was not installed")
+        if not (root / "usr" / "share" / "pipewire" / "pipewire-pulse.conf").is_file():
+            die("pipewire was built without the pulse compatibility config")
+        if not (root / "usr" / "share" / "alsa" / "ucm2").is_dir():
+            die("alsa-ucm-conf did not install /usr/share/alsa/ucm2")
+        if (root / "usr" / "lib" / "systemd" / "systemd").exists():
+            die("audio packages pulled systemd as pid 1")
         passwd = (root / "etc" / "passwd").read_text(encoding="utf-8", errors="replace")
         if not any(line.startswith("messagebus:") for line in passwd.splitlines()):
             die("sys-apps/dbus did not create the messagebus user")
@@ -183,6 +198,10 @@ def self_test() -> None:
         "sys-auth/elogind",
         "sys-auth/pambase",
         "=gui-wm/gamescope-3.17.1",
+        "media-sound/alsa-utils",
+        "media-libs/alsa-ucm-conf",
+        "media-video/pipewire",
+        "media-video/wireplumber",
     ]:
         die(f"device atoms drifted: {atoms}")
     if pins["FEX_ATOM"] in atoms or pins["SWIFTSHADER_ATOM"] in atoms:

@@ -43,6 +43,10 @@ ENV_KEYS = (
     "ELOGIND_ATOM",
     "PAMBASE_ATOM",
     "GAMESCOPE_ATOM",
+    "ALSA_UTILS_ATOM",
+    "ALSA_UCM_ATOM",
+    "PIPEWIRE_ATOM",
+    "WIREPLUMBER_ATOM",
     "FEX_ATOM",
     "SWIFTSHADER_ATOM",
     "BINPKG_FORMAT",
@@ -111,6 +115,10 @@ def atoms(pins: dict[str, str]) -> list[str]:
         pins["ELOGIND_ATOM"],
         pins["PAMBASE_ATOM"],
         pins["GAMESCOPE_ATOM"],
+        pins["ALSA_UTILS_ATOM"],
+        pins["ALSA_UCM_ATOM"],
+        pins["PIPEWIRE_ATOM"],
+        pins["WIREPLUMBER_ATOM"],
         pins["FEX_ATOM"],
     ]
 
@@ -453,6 +461,18 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 "media-libs/freetype harfbuzz",
                 "sys-auth/pambase elogind -systemd",
                 "sys-auth/elogind -systemd",
+                # sound-server is pipewire and pipewire-pulse. pipewire-alsa
+                # needs that flag. system-service and systemd would install
+                # a system unit. Bluetooth, JACK, and the extra DSP plugins
+                # are left off so the root stays a Gamescope image.
+                "media-video/pipewire sound-server pipewire-alsa dbus elogind "
+                "-systemd -system-service -bluetooth -ffmpeg -fftw -flatpak "
+                "-gstreamer -gsettings -jack-client -jack-sdk -libcamera -lv2 "
+                "-modemmanager -readline -roc -ssl -X -zeroconf -echo-cancel "
+                "-extra -ieee1394 -v4l pulseaudio -man -doc -test -selinux "
+                "-sofa -loudness",
+                "media-video/wireplumber elogind -systemd -system-service -doc -selinux -test",
+                "media-sound/alsa-utils -bat -doc -ieee1394 -libsamplerate -ncurses -selinux",
                 "",
             ]
         ),
@@ -467,6 +487,8 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 "app-emulation/FEX ~arm64",
                 "media-libs/swiftshader ~arm64",
                 "media-libs/libdisplay-info ~arm64",
+                "media-video/pipewire ~arm64",
+                "media-video/wireplumber ~arm64",
                 "",
             ]
         ),
