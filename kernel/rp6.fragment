@@ -18,8 +18,9 @@ CONFIG_MMC_SDHCI_MSM=y
 CONFIG_EXT4_FS=y
 CONFIG_VFAT_FS=y
 # FEX registers i386 and x86_64 ELF through binfmt_misc. Built in so
-# the OpenRC service does not depend on a module load. The same Image
-# boots QEMU virt; an unused registration does not change that boot.
+# the OpenRC fex-binfmt service does not depend on a module load.
+# The same Image boots QEMU virt; an unused registration does not
+# change that boot.
 CONFIG_BINFMT_MISC=y
 CONFIG_NLS_CODEPAGE_437=y
 CONFIG_NLS_ISO8859_1=y

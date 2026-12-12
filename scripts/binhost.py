@@ -1098,6 +1098,9 @@ def self_test() -> None:
     assert pins["FEX_ATOM"] == "=app-emulation/FEX-2610"
     assert pins["RETROARCH_ATOM"] == "=games-emulation/retroarch-1.22.2"
     assert pins["RETROARCH_ATOM"] in atoms(pins)
+    workflow = (REPO / ".github" / "workflows" / "binhost.yml").read_text(encoding="utf-8")
+    if 'branches: [main, "cursor/**"]' not in workflow:
+        die("binhost workflow does not run on cursor branches")
     assert pins["SWIFTSHADER_ATOM"] not in atoms(pins)
     assert "video_cards_lavapipe" in lavapipe_mesa_use(pins)
     assert "-video_cards_freedreno" in lavapipe_mesa_use(pins).split()
