@@ -46,8 +46,8 @@ start() {
 	# the stage image that has no gamescope yet.
 	mkdir -p /run/rp6
 	chmod 755 /run/rp6
-	touch /run/rp6/session.log /run/rp6/session-vulkan.txt
-	chmod 666 /run/rp6/session.log /run/rp6/session-vulkan.txt
+	touch /run/rp6/session.log /run/rp6/session-vulkan.txt /run/rp6/wifi-result
+	chmod 666 /run/rp6/session.log /run/rp6/session-vulkan.txt /run/rp6/wifi-result
 	printf 'session-start\n' >>/run/rp6/session.log
 	: >/run/rp6/session.started
 	if [ ! -x /usr/bin/gamescope ]; then

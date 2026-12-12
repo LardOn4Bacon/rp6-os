@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -483,6 +484,7 @@ DIAG_FILES = (
     "fan.txt",
     "rfkill.txt",
     "network.txt",
+    "networkmanager.txt",
     "input.txt",
     "session-gamescope.txt",
     "openrc.txt",
@@ -627,6 +629,14 @@ def check_diag_logs(image: Path, scratch: Path, slot: str, out_dir: Path) -> str
         network = (boot / "network.txt").read_text(encoding="utf-8", errors="replace")
         if "wlan present:" not in network:
             die(f"slot {slot} network log has no wlan line")
+        nm_log = (boot / "networkmanager.txt").read_text(encoding="utf-8", errors="replace")
+        if "nmcli" not in nm_log:
+            die(f"slot {slot} networkmanager log has no nmcli line")
+        if "--show-secrets" in nm_log.lower():
+            die(f"slot {slot} networkmanager log asks for secrets")
+        for match in re.finditer(r"(?i)psk=(\S*)", nm_log):
+            if match.group(1) not in {"", "***"}:
+                die(f"slot {slot} networkmanager log contains a passphrase")
         late = (boot / "dmesg-late.txt").read_text(encoding="utf-8", errors="replace")
         if late.startswith("dmesg-late: pending"):
             die(f"slot {slot} has no post-session dmesg")
