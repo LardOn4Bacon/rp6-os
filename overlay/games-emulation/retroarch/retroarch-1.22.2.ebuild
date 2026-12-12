@@ -70,7 +70,7 @@ src_configure() {
 		--enable-xmb \
 		--enable-zlib \
 		--disable-builtinzlib \
-		--disable-builtglslang \
+		--disable-builtinglslang \
 		--disable-cg \
 		--disable-discord \
 		--disable-ffmpeg \
