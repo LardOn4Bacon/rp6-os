@@ -171,12 +171,19 @@ def sha256_file(path: Path) -> str:
 def download(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     request = urllib.request.Request(url, headers={"User-Agent": "rp6-os-steam-bootstrap"})
+    total = 0
+    next_mark = 8 * 1024 * 1024
     with urllib.request.urlopen(request, timeout=300) as handle, dest.open("wb") as out:
         while True:
             chunk = handle.read(1024 * 1024)
             if not chunk:
                 break
             out.write(chunk)
+            total += len(chunk)
+            if total >= next_mark:
+                print(f"RP6_PROGRESS step=steam bytes={total}", flush=True)
+                next_mark += 8 * 1024 * 1024
+    print(f"RP6_PROGRESS step=steam bytes={total} done=1", flush=True)
 
 
 def extract(depot: Path, root: Path) -> int:

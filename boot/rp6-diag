@@ -1033,6 +1033,41 @@ def audio_text(dmesg: str) -> str:
     )
 
 
+def stack_report() -> str:
+    """FEX, Steam, RetroArch, Decky, and the data partition. Missing files stay in the log."""
+    lines = ["rp6-stack"]
+
+    def flag(name: str, path: str) -> None:
+        lines.append(f"{name}={'present' if Path(path).is_file() else 'absent'}")
+
+    flag("fex-interpreter", "/usr/bin/FEXInterpreter")
+    flag("fex", "/usr/bin/FEX")
+    flag("fexloader", "/usr/bin/FEXLoader")
+    flag("fexbash", "/usr/bin/FEXBash")
+    flag("steam-marker", "/home/gamer/.local/share/Steam/.rp6-steam-ready")
+    flag("retroarch", "/usr/bin/retroarch")
+    flag("shortcuts", "/usr/share/rp6-os/shortcuts.vdf")
+    flag("es-de", "/usr/bin/es-de")
+    flag("emulationstation", "/usr/bin/emulationstation")
+    binfmt = Path("/proc/sys/fs/binfmt_misc")
+    if (binfmt / "FEX-x86_64").exists() or (binfmt / "FEX-x86").exists():
+        lines.append("binfmt=registered")
+    elif (binfmt / "register").exists() or (binfmt / "status").exists():
+        lines.append("binfmt=unregistered")
+    else:
+        lines.append("binfmt=unavailable")
+    states = openrc_states()
+    for service in ("decky-loader", "armada-control", "fex-binfmt", "rp6-expand"):
+        lines.append(f"service-{service}={states.get(service, 'absent')}")
+    plugins = Path("/home/gamer/homebrew/plugins")
+    for name in ("armada-control", "lsfg-vk", "optiscaler", "armada-store", "armada-emulation"):
+        lines.append(f"plugin-{name}={'present' if (plugins / name).is_dir() else 'absent'}")
+    for mount in ("/", "/home", "/var/lib/rp6/data"):
+        lines.append(f"space {mount}")
+        lines.append(command_output(["df", "-B1", mount]).rstrip())
+    return "\n".join(lines) + "\n"
+
+
 def hardware_snapshot(root: Path, boot: Path, slot: str) -> None:
     dmesg = dmesg_text()
     write_text(root, boot / "dmesg.txt", dmesg)
@@ -1058,6 +1093,7 @@ def hardware_snapshot(root: Path, boot: Path, slot: str) -> None:
     write_text(root, boot / "rfkill.txt", sysfs_lines(Path("/sys/class/rfkill"), ("name", "type", "state", "hard", "soft")))
     write_text(root, boot / "network.txt", network_text())
     write_text(root, boot / "disk.txt", disk_text())
+    write_text(root, boot / "stack.txt", stack_report())
     write_text(root, boot / "tmp.txt", tmp_text())
     write_text(root, boot / "audio.txt", audio_text(dmesg))
     append_battery(root, boot, "boot")
@@ -1123,6 +1159,7 @@ def flush_session(root: Path, boot: Path, tag: str) -> None:
     write_text(root, boot / "dmesg-late.txt", dmesg)
     write_text(root, boot / "firmware.txt", firmware_text(dmesg))
     write_text(root, boot / "disk.txt", disk_text())
+    write_text(root, boot / "stack.txt", stack_report())
     write_text(root, boot / "tmp.txt", tmp_text())
     write_text(root, boot / "audio.txt", audio_text(dmesg))
     os.sync()
@@ -1669,6 +1706,20 @@ def self_test() -> None:
         raise SystemExit("an existing root node was replaced")
     if device_from_majmin("not-a-device") != "":
         raise SystemExit("maj:min parse accepted garbage")
+    report = stack_report()
+    for needle in (
+        "rp6-stack\n",
+        "retroarch=",
+        "binfmt=",
+        "service-decky-loader=",
+        "service-armada-control=",
+        "plugin-armada-store=",
+        "plugin-armada-emulation=",
+        "space /home\n",
+        "space /var/lib/rp6/data\n",
+    ):
+        if needle not in report:
+            raise SystemExit(f"stack report missing {needle!r}\n{report[:800]}")
     print("self-test ok", flush=True)
 
 

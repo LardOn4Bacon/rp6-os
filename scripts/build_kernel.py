@@ -63,6 +63,7 @@ CONTRACT = {
     "CONFIG_MMC_SDHCI_MSM": "y",
     "CONFIG_EXT4_FS": "y",
     "CONFIG_VFAT_FS": "y",
+    "CONFIG_BINFMT_MISC": "y",
     "CONFIG_PCI": "y",
     "CONFIG_PCI_HOST_GENERIC": "y",
     "CONFIG_VIRTIO_BLK": "y",
@@ -784,6 +785,7 @@ def self_test() -> None:
         "CONFIG_SERIAL_AMBA_PL011_CONSOLE=y",
         "CONFIG_PCI_HOST_GENERIC=y",
         "CONFIG_EXT4_FS=y",
+        "CONFIG_BINFMT_MISC=y",
     ):
         if pinned not in fragment:
             die(f"fragment does not pin {pinned}")

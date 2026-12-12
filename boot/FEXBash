@@ -1,0 +1,8 @@
+#!/bin/sh
+# Used only when the FEX package did not install its own FEXBash.
+# A package-provided FEXBash is left in place.
+if [ ! -x /usr/bin/FEXInterpreter ]; then
+	printf '%s\n' "FEXInterpreter is not installed" >&2
+	exit 1
+fi
+exec /usr/bin/FEXInterpreter /bin/bash "$@"

@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+# OpenRC helper for power profiles, the pwmfan curve, sleep, and RGB.
+# It speaks a line protocol on /run/rp6/armada.sock. It does not ship
+# Armada Store or Armada Emulation.
+
+description="Handheld power, fan, sleep, and RGB helper"
+
+command="/usr/libexec/rp6-armada-control"
+command_args="serve"
+command_background=true
+pidfile="/run/armada-control.pid"
+
+depend() {
+	after localmount
+	before rp6-session
+}
+
+start_pre() {
+	mkdir -p /run/rp6
+	chmod 755 /run/rp6
+	return 0
+}

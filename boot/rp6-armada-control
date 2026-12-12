@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""OpenRC power, fan, sleep, and RGB helper.
+
+Profiles write cpufreq governors and a max frequency taken from the
+policy that is actually present. The fan curve writes pwm1 on an hwmon
+chip named pwmfan. Sleep goes through elogind's loginctl. RGB writes
+sysfs LEDs that expose a multicolor interface, and leaves every other
+LED alone. Missing hardware is reported and is not an error.
+
+Armada Store and Armada Emulation are not implemented here.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+SOCK = Path("/run/rp6/armada.sock")
+PROFILES = {
+    "powersave": ("powersave", "quiet"),
+    "balanced": ("schedutil", "balanced"),
+    "performance": ("performance", "performance"),
+}
+CURVES: dict[str, tuple[tuple[int, int], ...]] = {
+    "quiet": ((40, 40), (60, 90), (75, 160), (90, 255)),
+    "balanced": ((40, 70), (55, 130), (70, 200), (85, 255)),
+    "performance": ((35, 120), (50, 190), (65, 255)),
+}
+GOVERNOR_FALLBACK = ("schedutil", "ondemand", "performance", "powersave")
+_lock = threading.Lock()
+_state = {"profile": "balanced", "rgb": -1}
+
+
+def pwm_for_temp(temp_c: float, curve: tuple[tuple[int, int], ...]) -> int:
+    if temp_c <= curve[0][0]:
+        return curve[0][1]
+    if temp_c >= curve[-1][0]:
+        return curve[-1][1]
+    for (left_t, left_p), (right_t, right_p) in zip(curve, curve[1:]):
+        if left_t <= temp_c <= right_t:
+            span = right_t - left_t
+            if span <= 0:
+                return right_p
+            return int(left_p + (right_p - left_p) * (temp_c - left_t) / span)
+    return curve[-1][1]
+
+
+def freq_target(profile: str, min_khz: int, max_khz: int) -> int:
+    if max_khz < min_khz:
+        min_khz, max_khz = max_khz, min_khz
+    if profile == "powersave":
+        return min_khz
+    if profile == "balanced":
+        return min_khz + (max_khz - min_khz) * 3 // 4
+    return max_khz
+
+
+def choose_governor(requested: str, available: list[str]) -> str:
+    if requested in available:
+        return requested
+    for name in GOVERNOR_FALLBACK:
+        if name in available:
+            return name
+    return available[0] if available else ""
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _write(path: Path, text: str) -> bool:
+    try:
+        path.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def _policies(sysfs: Path) -> list[Path]:
+    root = sysfs / "devices/system/cpu"
+    if not root.is_dir():
+        return []
+    found = []
+    for child in sorted(root.glob("cpufreq/policy*")):
+        if child.is_dir():
+            found.append(child)
+    if found:
+        return found
+    for child in sorted(root.glob("cpu*/cpufreq")):
+        if child.is_dir():
+            found.append(child)
+    return found
+
+
+def apply_profile(sysfs: Path, profile: str) -> str:
+    if profile not in PROFILES:
+        return f"unknown-profile {profile}"
+    governor, curve = PROFILES[profile]
+    notes: list[str] = []
+    for policy in _policies(sysfs):
+        available = _read(policy / "scaling_available_governors").split()
+        chosen = choose_governor(governor, available)
+        if chosen:
+            _write(policy / "scaling_governor", chosen)
+        min_khz = _read(policy / "cpuinfo_min_freq") or _read(policy / "scaling_min_freq")
+        max_khz = _read(policy / "cpuinfo_max_freq") or _read(policy / "scaling_max_freq")
+        try:
+            target = freq_target(profile, int(min_khz), int(max_khz))
+        except ValueError:
+            target = 0
+        if target > 0:
+            _write(policy / "scaling_max_freq", str(target))
+        notes.append(f"{policy.name}:{chosen or '-'}:{target or '-'}")
+    with _lock:
+        _state["profile"] = profile
+        _state["curve"] = curve
+    if not notes:
+        return f"profile={profile} cpufreq=absent"
+    return f"profile={profile} " + " ".join(notes)
+
+
+def _temps(sysfs: Path) -> list[float]:
+    found: list[float] = []
+    root = sysfs / "class/thermal"
+    if not root.is_dir():
+        return found
+    for zone in sorted(root.glob("thermal_zone*")):
+        raw = _read(zone / "temp")
+        try:
+            found.append(int(raw) / 1000.0)
+        except ValueError:
+            continue
+    return found
+
+
+def _pwm_chips(sysfs: Path) -> list[Path]:
+    root = sysfs / "class/hwmon"
+    found: list[Path] = []
+    if not root.is_dir():
+        return found
+    for chip in sorted(root.glob("hwmon*")):
+        if _read(chip / "name") == "pwmfan":
+            found.append(chip)
+    return found
+
+
+def apply_fan(sysfs: Path, curve_name: str) -> str:
+    curve = CURVES.get(curve_name)
+    if curve is None:
+        return "fan=unknown-curve"
+    chips = _pwm_chips(sysfs)
+    if not chips:
+        return "fan=absent"
+    temps = _temps(sysfs)
+    temp_c = max(temps) if temps else curve[0][0]
+    pwm = pwm_for_temp(temp_c, curve)
+    for chip in chips:
+        # 1 is manual PWM. The kernel cooling device is left alone when
+        # the chip is absent; this write is the handheld curve.
+        _write(chip / "pwm1_enable", "1")
+        _write(chip / "pwm1", str(pwm))
+    return f"fan={curve_name} temp_c={temp_c:.1f} pwm={pwm}"
+
+
+def rgb_leds(sysfs: Path) -> list[Path]:
+    root = sysfs / "class/leds"
+    found: list[Path] = []
+    if not root.is_dir():
+        return found
+    for led in sorted(root.iterdir()):
+        if (led / "multi_intensity").is_file() or "rgb" in led.name.casefold():
+            found.append(led)
+    return found
+
+
+def apply_rgb(sysfs: Path, level: int) -> str:
+    level = max(0, min(255, level))
+    leds = rgb_leds(sysfs)
+    if not leds:
+        return "rgb=absent"
+    for led in leds:
+        if (led / "multi_intensity").is_file():
+            current = _read(led / "multi_intensity").split()
+            if current:
+                _write(led / "multi_intensity", " ".join(str(level) for _ in current))
+        _write(led / "brightness", str(level))
+    with _lock:
+        _state["rgb"] = level
+    return f"rgb={level} count={len(leds)}"
+
+
+def mem_sleep(sysfs: Path) -> str:
+    return _read(sysfs / "power/mem_sleep") or "absent"
+
+
+def do_sleep() -> str:
+    if shutil.which("loginctl"):
+        proc = subprocess.run(["loginctl", "suspend"], check=False, timeout=20)
+        if proc.returncode == 0:
+            return "sleep=loginctl"
+    state = Path("/sys/power/state")
+    if _write(state, "mem"):
+        return "sleep=mem"
+    return "sleep=unavailable"
+
+
+def status(sysfs: Path) -> str:
+    with _lock:
+        profile = str(_state.get("profile", "balanced"))
+        rgb = _state.get("rgb", -1)
+    temps = _temps(sysfs)
+    temp = f"{max(temps):.1f}" if temps else "none"
+    chips = "yes" if _pwm_chips(sysfs) else "no"
+    return (
+        f"profile={profile} rgb={rgb} temp_c={temp} pwmfan={chips} "
+        f"mem_sleep={mem_sleep(sysfs)} policies={len(_policies(sysfs))}"
+    )
+
+
+def handle(line: str, sysfs: Path) -> str:
+    parts = line.strip().split()
+    if not parts:
+        return "empty"
+    cmd = parts[0]
+    if cmd == "status":
+        return status(sysfs)
+    if cmd == "profile" and len(parts) == 2:
+        applied = apply_profile(sysfs, parts[1])
+        with _lock:
+            curve = str(_state.get("curve", "balanced"))
+        return applied + " " + apply_fan(sysfs, curve)
+    if cmd == "rgb" and len(parts) == 2 and parts[1].isdigit():
+        return apply_rgb(sysfs, int(parts[1]))
+    if cmd == "sleep":
+        return do_sleep()
+    if cmd == "resume":
+        # Wake is the kernel handing the CPU back. elogind finishes the
+        # userspace side. There is no second sleep implementation here.
+        return "resume=elogind"
+    return "unknown"
+
+
+def _fan_loop(sysfs: Path, stop: threading.Event) -> None:
+    while not stop.wait(5):
+        with _lock:
+            curve = str(_state.get("curve", "balanced"))
+        apply_fan(sysfs, curve)
+
+
+def serve(sysfs: Path) -> int:
+    SOCK.parent.mkdir(parents=True, exist_ok=True)
+    if SOCK.exists():
+        SOCK.unlink()
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(SOCK))
+    os.chmod(SOCK, 0o660)
+    try:
+        import grp
+
+        os.chown(SOCK, 0, grp.getgrnam("gamer").gr_gid)
+    except (KeyError, OSError, ImportError):
+        pass
+    server.listen(4)
+    server.settimeout(1.0)
+    stop = threading.Event()
+    threading.Thread(target=_fan_loop, args=(sysfs, stop), daemon=True).start()
+    apply_profile(sysfs, "balanced")
+    try:
+        while True:
+            try:
+                conn, _addr = server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    data = conn.recv(256).decode("utf-8", "replace")
+                except OSError:
+                    continue
+                reply = handle(data, sysfs)
+                try:
+                    conn.sendall((reply + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+    finally:
+        stop.set()
+        server.close()
+    return 0
+
+
+def self_test() -> None:
+    if pwm_for_temp(40, CURVES["quiet"]) != 40:
+        raise SystemExit("quiet curve low point drifted")
+    if pwm_for_temp(90, CURVES["quiet"]) != 255:
+        raise SystemExit("quiet curve high point drifted")
+    mid = pwm_for_temp(50, CURVES["quiet"])
+    if not 40 < mid < 90:
+        raise SystemExit(f"quiet curve midpoint drifted: {mid}")
+    if freq_target("powersave", 300000, 3000000) != 300000:
+        raise SystemExit("powersave freq drifted")
+    if freq_target("performance", 300000, 3000000) != 3000000:
+        raise SystemExit("performance freq drifted")
+    if freq_target("balanced", 300000, 3000000) != 300000 + (2700000 * 3 // 4):
+        raise SystemExit("balanced freq drifted")
+    if choose_governor("performance", ["schedutil", "powersave"]) != "schedutil":
+        raise SystemExit("governor fallback drifted")
+    scratch = Path("/tmp/rp6-armada-self")
+    if scratch.exists():
+        import shutil
+
+        shutil.rmtree(scratch)
+    policy = scratch / "devices/system/cpu/cpufreq/policy0"
+    policy.mkdir(parents=True)
+    (policy / "scaling_available_governors").write_text("powersave schedutil performance\n", encoding="utf-8")
+    (policy / "cpuinfo_min_freq").write_text("300000\n", encoding="utf-8")
+    (policy / "cpuinfo_max_freq").write_text("3000000\n", encoding="utf-8")
+    (policy / "scaling_governor").write_text("schedutil\n", encoding="utf-8")
+    (policy / "scaling_max_freq").write_text("3000000\n", encoding="utf-8")
+    zone = scratch / "class/thermal/thermal_zone0"
+    zone.mkdir(parents=True)
+    (zone / "temp").write_text("70000\n", encoding="utf-8")
+    chip = scratch / "class/hwmon/hwmon0"
+    chip.mkdir(parents=True)
+    (chip / "name").write_text("pwmfan\n", encoding="utf-8")
+    (chip / "pwm1").write_text("0\n", encoding="utf-8")
+    (chip / "pwm1_enable").write_text("2\n", encoding="utf-8")
+    led = scratch / "class/leds/rgb:status"
+    led.mkdir(parents=True)
+    (led / "brightness").write_text("0\n", encoding="utf-8")
+    (led / "multi_intensity").write_text("0 0 0\n", encoding="utf-8")
+    other = scratch / "class/leds/mmc0::"
+    other.mkdir(parents=True)
+    (other / "brightness").write_text("1\n", encoding="utf-8")
+    (scratch / "power").mkdir()
+    (scratch / "power/mem_sleep").write_text("s2idle [deep]\n", encoding="utf-8")
+    text = apply_profile(scratch, "powersave")
+    if "powersave" not in text or (policy / "scaling_max_freq").read_text(encoding="utf-8").strip() != "300000":
+        raise SystemExit(f"powersave was not applied\n{text}")
+    fan = apply_fan(scratch, "balanced")
+    if "pwmfan" in fan or "fan=balanced" not in fan:
+        raise SystemExit(f"fan line drifted: {fan}")
+    if (chip / "pwm1").read_text(encoding="utf-8").strip() in {"", "0"}:
+        raise SystemExit("pwm was not written")
+    rgb = apply_rgb(scratch, 40)
+    if rgb != "rgb=40 count=1":
+        raise SystemExit(f"rgb count drifted: {rgb}")
+    if (other / "brightness").read_text(encoding="utf-8").strip() != "1":
+        raise SystemExit("an unrelated LED was changed")
+    if "s2idle" not in status(scratch):
+        raise SystemExit("mem_sleep was not reported")
+    if handle("resume", scratch) != "resume=elogind":
+        raise SystemExit("resume reply drifted")
+    if not handle("profile no-such", scratch).startswith("unknown-profile"):
+        raise SystemExit("unknown profile was accepted")
+    print("armada-control self-test ok", flush=True)
+
+
+def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        self_test()
+        return 0
+    if len(sys.argv) == 2 and sys.argv[1] == "serve":
+        return serve(Path("/sys"))
+    if len(sys.argv) >= 2:
+        print(handle(" ".join(sys.argv[1:]), Path("/sys")))
+        return 0
+    print("usage: rp6-armada-control serve|--self-test", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,63 @@
+rp6-os Steam, FEX, RetroArch, and Decky stack
+
+This file is installed on the image. Nothing here has been run on the
+Pocket 6. QEMU virt boots the same root and must not download or hang.
+
+Storage
+  The fourth partition (label rp6-data) is mounted at /var/lib/rp6/data
+  and, when its MBR disk id matches this image, is grown to the rest of
+  the SD card. /home is then a bind mount of that filesystem. Disks
+  whose driver is UFS are not edited. The A/B root slots stay small.
+
+FEX-Emu
+  The image installs the FEX host binaries (FEXInterpreter, FEX or
+  FEXLoader, and FEXBash) and an OpenRC binfmt_misc service. Config.json
+  enables TSO and Vulkan/GL thunks aimed at the host Mesa Turnip ICD
+  (Adreno 740). The packaged ebuild is built with thunk libraries off,
+  because those libraries need an x86 sysroot at compile time. The
+  config is in place so a later thunk library is picked up. The x86-64
+  RootFS is not in the image. The first online boot downloads the
+  official Fedora image from rootfs.fex-emu.gg into
+  /home/gamer/.fex-emu/RootFS.
+
+Steam
+  Big Picture is gamescope -e -- steam -gamepadui -steamos3 -steampal
+  -steamdeck -cef-enable-remote-debugging. The client is Valve's arm64
+  bootstrap, fetched on first online boot, not committed. CEF remote
+  debugging is the port Decky's loader uses.
+
+RetroArch
+  games-emulation/retroarch is built for Wayland, Vulkan, and SDL2.
+  The menu is ozone. Audio is ALSA through PipeWire. Saves live under
+  /home/gamer/.config/retroarch, which is on the data partition.
+  A shortcuts.vdf seed registers it as a non-Steam shortcut. No core,
+  BIOS, or game is installed. ES-DE is not installed.
+
+Decky Loader
+  OpenRC service decky-loader runs PluginLoader when the first online
+  boot has fetched it from the upstream release. The Decky store is
+  left enabled. The service returns success when the binary is absent,
+  which is the QEMU and offline case.
+
+Armada Control
+  OpenRC service armada-control is an original sysfs helper: cpufreq
+  profiles (powersave, balanced, performance), a pwmfan curve, elogind
+  suspend, and RGB LEDs that expose a multicolor sysfs interface.
+  Armada Store and Armada Emulation are not installed.
+
+LSFG-VK
+  The first online boot fetches the upstream lsfg-vk release (native
+  aarch64 when that asset exists, otherwise the linux x86_64 build)
+  into ~/.local/share/lsfg-vk. The Decky plugin can then enable a
+  Vulkan layer JSON. The Lossless Scaling DLL is not downloaded.
+
+OptiScaler
+  The first online boot fetches an upstream release asset whose name
+  contains ARM64EC into ~/.local/share/rp6/optiscaler. A generic x64
+  zip is not used. The Decky plugin copies that tree into one Proton
+  prefix when asked. It is not applied to every game.
+
+Offline and QEMU
+  If the Steam host does not answer, Gamescope launches RetroArch, or
+  rp6-turnip-proof when RetroArch is not installed. QEMU virt takes
+  the headless path and does not run the bootstrap.

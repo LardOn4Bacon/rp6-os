@@ -993,6 +993,21 @@ def self_test() -> None:
     proc = subprocess.run([sys.executable, str(REPO / "scripts" / "install_audio_conf.py"), "--self-test"], check=False)
     if proc.returncode != 0:
         die("install_audio_conf self-test failed")
+    for script, label in (
+        (REPO / "boot" / "rp6-expand", "expand"),
+        (REPO / "boot" / "rp6-armada-control", "armada-control"),
+        (REPO / "boot" / "rp6-online-bootstrap", "online-bootstrap"),
+        (REPO / "boot" / "decky" / "lsfg-vk" / "main.py", "lsfg plugin"),
+        (REPO / "scripts" / "steam_shortcuts.py", "steam shortcuts"),
+        (REPO / "scripts" / "session_plan.py", "session plan"),
+        (REPO / "scripts" / "fetch_layers.py", "layer fetch"),
+        (REPO / "scripts" / "fetch_fex_rootfs.py", "fex rootfs"),
+        (REPO / "scripts" / "fetch_steam_client.py", "steam client"),
+        (REPO / "scripts" / "install_device_packages.py", "device packages"),
+    ):
+        proc = subprocess.run([sys.executable, str(script), "--self-test"], check=False)
+        if proc.returncode != 0:
+            die(f"{label} self-test failed")
     print("self-test ok", flush=True)
 
 

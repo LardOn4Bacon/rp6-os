@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# Grow the SD card data partition and bind it over /home.
+# The helper returns without changing a disk it cannot prove is the
+# rp6-os card. This service always returns success so a missing tool
+# cannot stop the boot.
+
+description="Grow the SD data partition and bind /home onto it"
+
+depend() {
+	after localmount
+	before rp6-diag rp6-session
+}
+
+start() {
+	if [ ! -x /usr/libexec/rp6-expand ]; then
+		einfo "rp6-expand is absent"
+		return 0
+	fi
+	/usr/libexec/rp6-expand start || einfo "rp6-expand reported a problem"
+	return 0
+}

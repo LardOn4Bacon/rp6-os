@@ -1,0 +1,38 @@
+#!/sbin/openrc-run
+# Register FEX-Emu as the interpreter for i386 and x86_64 ELF.
+# A kernel without binfmt_misc logs and continues. QEMU virt must
+# still reach the ready marker.
+
+description="Register FEX-Emu with binfmt_misc"
+
+depend() {
+	after localmount
+	before rp6-session
+}
+
+start() {
+	if [ ! -x /usr/bin/FEXInterpreter ]; then
+		einfo "FEXInterpreter is absent"
+		return 0
+	fi
+	if [ ! -d /proc/sys/fs/binfmt_misc ]; then
+		modprobe binfmt_misc >/dev/null 2>&1 || true
+	fi
+	if [ ! -e /proc/sys/fs/binfmt_misc/register ]; then
+		mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc >/dev/null 2>&1 || true
+	fi
+	if [ ! -w /proc/sys/fs/binfmt_misc/register ]; then
+		einfo "binfmt_misc is unavailable"
+		return 0
+	fi
+	# ELF class, data, and machine fields FEX uses for x86_64 and i386.
+	if [ ! -e /proc/sys/fs/binfmt_misc/FEX-x86_64 ]; then
+		printf '%s\n' ':FEX-x86_64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/FEXInterpreter:POCF' \
+			>/proc/sys/fs/binfmt_misc/register || einfo "FEX-x86_64 registration failed"
+	fi
+	if [ ! -e /proc/sys/fs/binfmt_misc/FEX-x86 ]; then
+		printf '%s\n' ':FEX-x86:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x03\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/FEXInterpreter:POCF' \
+			>/proc/sys/fs/binfmt_misc/register || einfo "FEX-x86 registration failed"
+	fi
+	return 0
+}

@@ -137,13 +137,28 @@ def install_files(root: Path) -> None:
         REPO / "boot" / "rp6-firmware": libexec / "rp6-firmware",
         REPO / "scripts" / "fetch_steam_client.py": libexec / "rp6-steam-bootstrap",
         REPO / "scripts" / "fetch_fex_rootfs.py": libexec / "rp6-fetch-fex-rootfs",
+        REPO / "scripts" / "fetch_layers.py": libexec / "rp6-fetch-layers",
+        REPO / "scripts" / "steam_shortcuts.py": libexec / "rp6-steam-shortcuts",
+        REPO / "scripts" / "session_plan.py": libexec / "rp6-session-plan",
         REPO / "boot" / "rp6-turnip-proof": libexec / "rp6-turnip-proof",
+        REPO / "boot" / "rp6-expand": libexec / "rp6-expand",
+        REPO / "boot" / "rp6-expand.initd": root / "etc" / "init.d" / "rp6-expand",
+        REPO / "boot" / "fex-binfmt.initd": root / "etc" / "init.d" / "fex-binfmt",
+        REPO / "boot" / "decky-loader.initd": root / "etc" / "init.d" / "decky-loader",
+        REPO / "boot" / "rp6-decky": libexec / "rp6-decky",
+        REPO / "boot" / "armada-control.initd": root / "etc" / "init.d" / "armada-control",
+        REPO / "boot" / "rp6-armada-control": libexec / "rp6-armada-control",
+        REPO / "boot" / "rp6-online-bootstrap": libexec / "rp6-online-bootstrap",
+        REPO / "boot" / "retroarch.cfg": root / "etc" / "rp6-os" / "retroarch.cfg",
+        REPO / "boot" / "rp6-stack.txt": root / "usr" / "share" / "doc" / "rp6-os" / "stack.txt",
     }
     for src, dest in copies.items():
         if not src.is_file():
             die(f"missing {src}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(src.read_bytes())
-        dest.chmod(0o755)
+        mode = 0o644 if dest.suffix in {".cfg", ".txt", ".json"} else 0o755
+        dest.chmod(mode)
     link = root / "etc" / "runlevels" / "default" / "rp6-session"
     if link.is_symlink() or link.exists():
         link.unlink()
@@ -159,6 +174,12 @@ def install_files(root: Path) -> None:
     if fw_link.is_symlink() or fw_link.exists():
         fw_link.unlink()
     fw_link.symlink_to("/etc/init.d/rp6-firmware")
+    enable_boot_service(root, "rp6-expand")
+    for name in ("fex-binfmt", "decky-loader", "armada-control"):
+        link = root / "etc" / "runlevels" / "default" / name
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(f"/etc/init.d/{name}")
     # dbus must be up before elogind. Both are boot services so the
     # default runlevel's `need dbus elogind` is already satisfied.
     enable_boot_service(root, "dbus")
@@ -208,9 +229,95 @@ def ensure_gamer(root: Path) -> None:
     os.chown(home, uid, gid)
 
 
+def install_decky_tree(root: Path, uid: int, gid: int) -> None:
+    source = REPO / "boot" / "decky"
+    dest_root = root / "home" / "gamer" / "homebrew" / "plugins"
+    for plugin in sorted(path for path in source.iterdir() if path.is_dir()):
+        if plugin.name in {"armada-store", "armada-emulation"}:
+            die(f"refusing to install {plugin.name}")
+        for path in plugin.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(source)
+            dest = dest_root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(path.read_bytes())
+            os.chown(dest, uid, gid)
+            os.chmod(dest, 0o644)
+        os.chown(dest_root / plugin.name, uid, gid)
+    settings = root / "home" / "gamer" / "homebrew" / "settings"
+    settings.mkdir(parents=True, exist_ok=True)
+    store = settings / "store.json"
+    store.write_text('{"enabled": true}\n', encoding="utf-8")
+    os.chown(settings, uid, gid)
+    os.chown(store, uid, gid)
+    os.chmod(store, 0o644)
+
+
+def install_fex_config(root: Path, uid: int, gid: int) -> None:
+    sys.path.insert(0, str(REPO / "scripts"))
+    from fetch_fex_rootfs import config_text
+
+    text = config_text("")
+    etc = root / "etc" / "fex-emu" / "Config.json"
+    etc.parent.mkdir(parents=True, exist_ok=True)
+    etc.write_text(text, encoding="utf-8")
+    etc.chmod(0o644)
+    user = root / "home" / "gamer" / ".fex-emu" / "Config.json"
+    user.parent.mkdir(parents=True, exist_ok=True)
+    user.write_text(text, encoding="utf-8")
+    os.chown(user.parent, uid, gid)
+    os.chown(user, uid, gid)
+    os.chmod(user, 0o644)
+
+
+def install_shortcuts(root: Path, uid: int, gid: int) -> None:
+    sys.path.insert(0, str(REPO / "scripts"))
+    from steam_shortcuts import install_into, write_seed
+
+    write_seed(root)
+    home = root / "home" / "gamer"
+    written = install_into(home)
+    for path in written:
+        os.chown(path, uid, gid)
+        parent = path.parent
+        while parent != home and parent.is_relative_to(home):
+            os.chown(parent, uid, gid)
+            parent = parent.parent
+
+
+def link_fex_names(root: Path) -> None:
+    bindir = root / "usr" / "bin"
+    fex = bindir / "FEX"
+    loader = bindir / "FEXLoader"
+    if fex.is_file() and not loader.exists():
+        loader.symlink_to("FEX")
+    bash = bindir / "FEXBash"
+    if not bash.exists():
+        bash.write_bytes((REPO / "boot" / "FEXBash").read_bytes())
+        bash.chmod(0o755)
+
+
+def gamer_ids(root: Path) -> tuple[int, int]:
+    stat = (root / "etc" / "passwd").read_text(encoding="utf-8")
+    for line in stat.splitlines():
+        parts = line.split(":")
+        if parts and parts[0] == "gamer":
+            return int(parts[2]), int(parts[3])
+    die("gamer is missing from passwd after useradd")
+    return 0, 0
+
+
 def install(root: Path) -> None:
     install_files(root)
     ensure_gamer(root)
+    uid, gid = gamer_ids(root)
+    install_decky_tree(root, uid, gid)
+    install_fex_config(root, uid, gid)
+    install_shortcuts(root, uid, gid)
+    link_fex_names(root)
+    home = root / "home" / "gamer"
+    os.chown(home, uid, gid)
 
 
 def self_test() -> None:
@@ -227,6 +334,23 @@ def self_test() -> None:
         die("wireplumber profile still requires bluetooth")
     if "hardware.audio = required" not in WIREPLUMBER_PROFILE:
         die("wireplumber profile does not require audio")
+    for name in (
+        "rp6-expand.initd",
+        "fex-binfmt.initd",
+        "decky-loader.initd",
+        "armada-control.initd",
+    ):
+        text = (REPO / "boot" / name).read_text(encoding="utf-8")
+        if not text.startswith("#!/sbin/openrc-run"):
+            die(f"{name} is not an OpenRC service")
+        if "systemctl" in text or "systemd" in text:
+            die(f"{name} names systemd")
+    plugins = REPO / "boot" / "decky"
+    names = {path.name for path in plugins.iterdir() if path.is_dir()}
+    if "armada-store" in names or "armada-emulation" in names:
+        die("decky tree contains a skipped plugin")
+    if "armada-control" not in names or "lsfg-vk" not in names or "optiscaler" not in names:
+        die("decky tree is missing a confirmed plugin")
     proof = REPO / "boot" / "rp6-turnip-proof"
     if not proof.is_file():
         die("boot/rp6-turnip-proof is missing")

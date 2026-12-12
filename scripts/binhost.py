@@ -48,6 +48,7 @@ ENV_KEYS = (
     "PIPEWIRE_ATOM",
     "WIREPLUMBER_ATOM",
     "FEX_ATOM",
+    "RETROARCH_ATOM",
     "SWIFTSHADER_ATOM",
     "BINPKG_FORMAT",
     "BINPKG_SIGNING",
@@ -120,6 +121,7 @@ def atoms(pins: dict[str, str]) -> list[str]:
         pins["PIPEWIRE_ATOM"],
         pins["WIREPLUMBER_ATOM"],
         pins["FEX_ATOM"],
+        pins["RETROARCH_ATOM"],
     ]
 
 
@@ -473,6 +475,9 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 "-sofa -loudness",
                 "media-video/wireplumber elogind -systemd -system-service -doc -selinux -test",
                 "media-sound/alsa-utils -bat -doc -ieee1394 -libsamplerate -ncurses -selinux",
+                # RetroArch's SDL2 gamepad path. X and Pulse are left off;
+                # the session audio path is PipeWire's ALSA compatibility.
+                "media-libs/libsdl2 joystick video alsa -pulseaudio -X",
                 "",
             ]
         ),
@@ -489,6 +494,7 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 "media-libs/libdisplay-info ~arm64",
                 "media-video/pipewire ~arm64",
                 "media-video/wireplumber ~arm64",
+                "games-emulation/retroarch ~arm64",
                 "",
             ]
         ),
@@ -1090,6 +1096,8 @@ def self_test() -> None:
     assert pins["PAMBASE_ATOM"] == "sys-auth/pambase"
     assert pins["GAMESCOPE_ATOM"] == "=gui-wm/gamescope-3.17.1"
     assert pins["FEX_ATOM"] == "=app-emulation/FEX-2610"
+    assert pins["RETROARCH_ATOM"] == "=games-emulation/retroarch-1.22.2"
+    assert pins["RETROARCH_ATOM"] in atoms(pins)
     assert pins["SWIFTSHADER_ATOM"] not in atoms(pins)
     assert "video_cards_lavapipe" in lavapipe_mesa_use(pins)
     assert "-video_cards_freedreno" in lavapipe_mesa_use(pins).split()
