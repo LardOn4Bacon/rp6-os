@@ -196,9 +196,50 @@ start_audio() {
 	log "RP6OS_PIPEWIRE_FAIL socket=$sock"
 }
 
+# Wi-Fi setup. QEMU virt has no wireless device, so that branch only
+# logs the skip. On the device, --decide waits briefly for a saved
+# connection and otherwise runs the wizard inside Gamescope. Skip, a
+# missing radio, and a wizard that cannot open a window all continue
+# into Steam or the Turnip proof. A passphrase never goes in this log.
+maybe_wifi() {
+	if [ ! -x /usr/libexec/rp6-wifi-wizard ]; then
+		log "RP6OS_WIFI_SKIP reason=no-wizard"
+		return 0
+	fi
+	if [ -w "$session_log" ]; then
+		decision=$(timeout 40 /usr/libexec/rp6-wifi-wizard --decide 2>>"$session_log" || true)
+	else
+		decision=$(timeout 40 /usr/libexec/rp6-wifi-wizard --decide 2>/dev/null || true)
+	fi
+	decision=$(printf '%s\n' "$decision" | head -n 1)
+	log "RP6OS_WIFI_DECISION=${decision:-fail}"
+	case "$decision" in
+	skip:*)
+		log "RP6OS_WIFI_SKIP reason=${decision#skip:}"
+		return 0
+		;;
+	esac
+	prepare_gamescope
+	log "RP6OS_WIFI_WIZARD"
+	# shellcheck disable=SC2086
+	set -- gamescope $GS_PANEL --expose-wayland -- /usr/libexec/rp6-wifi-wizard
+	log "RP6OS_WIFI_ARGV=$*"
+	if [ -w "$session_log" ]; then
+		"$@" >>"$session_log" 2>&1
+	else
+		"$@"
+	fi
+	log "RP6OS_WIFI_WIZARD_EXIT=$?"
+	if [ -f /run/rp6/wifi-result ] && grep -q '^connected$' /run/rp6/wifi-result; then
+		log "RP6OS_WIFI_ONLINE"
+		sleep 2
+	fi
+}
+
 start_audio
 
 if [ "$qemu" -eq 1 ]; then
+	log "RP6OS_WIFI_SKIP reason=no-device"
 	icd=""
 	for candidate in /usr/share/vulkan/icd.d/lvp_icd.*.json; do
 		if [ -f "$candidate" ]; then
@@ -239,6 +280,7 @@ for candidate in /usr/share/vulkan/icd.d/*turnip* /usr/share/vulkan/icd.d/*freed
 		break
 	fi
 done
+maybe_wifi
 
 steam_root=${HOME}/.local/share/Steam
 online=0

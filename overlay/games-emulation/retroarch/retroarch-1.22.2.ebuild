@@ -28,7 +28,7 @@ RDEPEND="
 	media-libs/alsa-lib
 	media-libs/freetype:2
 	media-libs/libglvnd
-	media-libs/libsdl2[alsa,joystick,video]
+	media-libs/libsdl2[joystick,video]
 	media-libs/mesa[opengl,vulkan,wayland,X]
 	media-libs/vulkan-loader
 	media-video/pipewire:=

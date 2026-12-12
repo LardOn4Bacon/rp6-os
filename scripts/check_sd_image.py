@@ -512,6 +512,56 @@ def check_root(slot: Path, layout: dict[str, str], root_uuid: str, slot_name: st
     hifi = slot / "usr" / "share" / "alsa" / "ucm2" / "RetroidPocket" / "SM8550" / "HiFi.conf"
     if not hifi.is_file() or 'SectionDevice."Speaker"' not in hifi.read_text(encoding="utf-8"):
         die(f"{slot_name} UCM file has no speaker device")
+    if "rp6-wifi-wizard" not in session_user or "RP6OS_WIFI_SKIP" not in session_user:
+        die(f"{slot_name} session does not run the Wi-Fi wizard")
+    if "RP6OS_WIFI_WIZARD" not in session_user:
+        die(f"{slot_name} session does not log the Wi-Fi wizard")
+    wizard = slot / "usr" / "libexec" / "rp6-wifi-wizard"
+    if wizard.read_bytes() != (REPO / "boot" / "rp6-wifi-wizard").read_bytes():
+        die(f"{slot_name} wifi wizard does not match boot/rp6-wifi-wizard")
+    if not os.access(wizard, os.X_OK):
+        die(f"{slot_name} wifi wizard is not executable")
+    if "Skip / Continue Offline" not in wizard.read_text(encoding="utf-8"):
+        die(f"{slot_name} wifi wizard has no offline skip")
+    nm_link = slot / "etc" / "runlevels" / "default" / "NetworkManager"
+    if not nm_link.is_symlink() or os.readlink(nm_link) != "/etc/init.d/NetworkManager":
+        die(f"{slot_name} NetworkManager is not in the default runlevel")
+    for level in ("boot", "default"):
+        directory = slot / "etc" / "runlevels" / level
+        for name in ("dhcpcd", "wpa_supplicant", "iwd"):
+            if (directory / name).exists():
+                die(f"{slot_name} still starts {name} from {level}")
+        if directory.is_dir():
+            for path in directory.iterdir():
+                if path.name.startswith("net.") and path.name != "net.lo":
+                    die(f"{slot_name} still starts {path.name} beside NetworkManager")
+    nmcli = slot / "usr" / "bin" / "nmcli"
+    if not nmcli.is_file() or not os.access(nmcli, os.X_OK):
+        die(f"{slot_name} is missing /usr/bin/nmcli")
+    wpa_bins = [slot / "usr" / "sbin" / "wpa_supplicant", slot / "sbin" / "wpa_supplicant"]
+    if not any(path.is_file() for path in wpa_bins):
+        die(f"{slot_name} is missing wpa_supplicant")
+    regdb = [slot / "lib" / "firmware" / "regulatory.db", slot / "usr" / "lib" / "firmware" / "regulatory.db"]
+    if not any(path.is_file() for path in regdb):
+        die(f"{slot_name} is missing regulatory.db")
+    sdl = list((slot / "usr").glob("lib*/libSDL2-2.0.so*"))
+    if not sdl:
+        die(f"{slot_name} is missing libSDL2")
+    rule = slot / "etc" / "polkit-1" / "rules.d" / "50-rp6-networkmanager.rules"
+    if not rule.is_file() or rule.read_bytes() != (REPO / "boot" / "50-rp6-networkmanager.rules").read_bytes():
+        die(f"{slot_name} polkit rule does not match boot/50-rp6-networkmanager.rules")
+    nm_conf = slot / "etc" / "NetworkManager" / "NetworkManager.conf"
+    if not nm_conf.is_file() or nm_conf.read_bytes() != (REPO / "boot" / "NetworkManager.conf").read_bytes():
+        die(f"{slot_name} NetworkManager.conf does not match")
+    group = (slot / "etc" / "group").read_text(encoding="utf-8", errors="replace")
+    for name in ("plugdev", "netdev"):
+        members = ""
+        for line in group.splitlines():
+            parts = line.split(":")
+            if parts and parts[0] == name and len(parts) >= 4:
+                members = parts[3]
+        if "gamer" not in members.split(","):
+            die(f"{slot_name} gamer is not in {name}")
     if "timeout 20 rc-service elogind" not in (slot / "etc" / "init.d" / "rp6-session").read_text(encoding="utf-8"):
         die(f"{slot_name} session does not time out elogind")
     diag = slot / "etc" / "init.d" / "rp6-diag"

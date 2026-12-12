@@ -409,6 +409,10 @@ def self_test() -> None:
     head = user.index("--backend headless")
     if user.index("rp6-online-bootstrap") < user.index("exit $?", head):
         die("online bootstrap runs on the QEMU path")
+    if "rp6-wifi-wizard" not in user or "RP6OS_WIFI_SKIP" not in user:
+        die("session does not skip or run the Wi-Fi wizard")
+    if "RP6OS_PIPEWIRE_START" not in user:
+        die("session does not start pipewire")
     init = (REPO / "boot" / "rp6-session.initd").read_text(encoding="utf-8")
     if "need dbus elogind" not in init:
         die("session service does not need dbus and elogind")

@@ -987,6 +987,9 @@ def self_test() -> None:
     proc = subprocess.run([sys.executable, str(REPO / "scripts" / "session_install.py"), "--self-test"], check=False)
     if proc.returncode != 0:
         die("session_install self-test failed")
+    proc = subprocess.run([sys.executable, str(REPO / "boot" / "rp6-wifi-wizard"), "--self-test"], check=False)
+    if proc.returncode != 0:
+        die("wifi wizard self-test failed")
     proc = subprocess.run([sys.executable, str(REPO / "scripts" / "install_firmware.py"), "--self-test"], check=False)
     if proc.returncode != 0:
         die("install_firmware self-test failed")

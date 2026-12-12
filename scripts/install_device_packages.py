@@ -53,6 +53,10 @@ DEVICE_KEYS = (
     "WIREPLUMBER_ATOM",
     "FEX_ATOM",
     "RETROARCH_ATOM",
+    "NM_ATOM",
+    "WPA_ATOM",
+    "REGDB_ATOM",
+    "LIBSDL_ATOM",
 )
 
 
@@ -201,6 +205,25 @@ def install(root: Path, binhost: Path) -> None:
         for name in ("es-de", "emulationstation", "box64"):
             if (root / "usr" / "bin" / name).exists():
                 die(f"{name} was installed")
+        nmcli = root / "usr" / "bin" / "nmcli"
+        if not nmcli.is_file() or not os.access(nmcli, os.X_OK):
+            die("NetworkManager did not install /usr/bin/nmcli")
+        if not (root / "etc" / "init.d" / "NetworkManager").is_file():
+            die("NetworkManager did not install an OpenRC service")
+        wpa = root / "usr" / "sbin" / "wpa_supplicant"
+        if not wpa.is_file():
+            wpa = root / "sbin" / "wpa_supplicant"
+        if not wpa.is_file() or not os.access(wpa, os.X_OK):
+            die("wpa_supplicant was not installed")
+        regdb = [
+            root / "lib" / "firmware" / "regulatory.db",
+            root / "usr" / "lib" / "firmware" / "regulatory.db",
+        ]
+        if not any(path.is_file() for path in regdb):
+            die("wireless-regdb did not install regulatory.db")
+        sdl = list((root / "usr").glob("lib*/libSDL2-2.0.so*")) + list((root / "lib").glob("libSDL2-2.0.so*"))
+        if not sdl:
+            die("libsdl2 was not installed")
         passwd = (root / "etc" / "passwd").read_text(encoding="utf-8", errors="replace")
         if not any(line.startswith("messagebus:") for line in passwd.splitlines()):
             die("sys-apps/dbus did not create the messagebus user")
@@ -226,6 +249,10 @@ def self_test() -> None:
         "media-video/wireplumber",
         "=app-emulation/FEX-2610",
         "=games-emulation/retroarch-1.22.2",
+        "=net-misc/networkmanager-1.56.1",
+        "net-wireless/wpa_supplicant",
+        "net-wireless/wireless-regdb",
+        "=media-libs/libsdl2-2.32.10",
     ]:
         die(f"device atoms drifted: {atoms}")
     if pins["SWIFTSHADER_ATOM"] in atoms:

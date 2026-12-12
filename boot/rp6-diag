@@ -623,6 +623,38 @@ def network_text() -> str:
     return head + "\n".join(lines) + "\n"
 
 
+# Status only. These commands do not print connection secrets.
+NM_STATUS_COMMANDS = (
+    "nmcli general status",
+    "nmcli device status",
+    "nmcli -t -f SSID,SIGNAL,SECURITY device wifi list",
+)
+
+
+def redact_nm(text: str) -> str:
+    lines = []
+    for line in text.splitlines():
+        lowered = line.lower()
+        replaced = line
+        for key in ("wifi-sec.psk=", "802-11-wireless-security.psk=", "password=", "psk="):
+            pos = lowered.find(key)
+            if pos >= 0:
+                replaced = line[: pos + len(key)] + "***"
+                break
+        lines.append(replaced)
+    return "\n".join(lines)
+
+
+def networkmanager_text() -> str:
+    if shutil.which("nmcli") is None:
+        return "nmcli: absent\n"
+    chunks = []
+    for shown in NM_STATUS_COMMANDS:
+        chunks.append("$ " + shown)
+        chunks.append(redact_nm(command_output(shown.split())).rstrip())
+    return "\n".join(chunks) + "\n"
+
+
 def firmware_list_text() -> str:
     lines: list[str] = []
     seen: set[str] = set()
@@ -1092,6 +1124,7 @@ def hardware_snapshot(root: Path, boot: Path, slot: str) -> None:
     )
     write_text(root, boot / "rfkill.txt", sysfs_lines(Path("/sys/class/rfkill"), ("name", "type", "state", "hard", "soft")))
     write_text(root, boot / "network.txt", network_text())
+    write_text(root, boot / "networkmanager.txt", networkmanager_text())
     write_text(root, boot / "disk.txt", disk_text())
     write_text(root, boot / "stack.txt", stack_report())
     write_text(root, boot / "tmp.txt", tmp_text())
@@ -1162,6 +1195,7 @@ def flush_session(root: Path, boot: Path, tag: str) -> None:
     write_text(root, boot / "stack.txt", stack_report())
     write_text(root, boot / "tmp.txt", tmp_text())
     write_text(root, boot / "audio.txt", audio_text(dmesg))
+    write_text(root, boot / "networkmanager.txt", networkmanager_text())
     os.sync()
 
 
@@ -1720,6 +1754,11 @@ def self_test() -> None:
     ):
         if needle not in report:
             raise SystemExit(f"stack report missing {needle!r}\n{report[:800]}")
+    if redact_nm("psk=supersecret") != "psk=***" or "supersecret" in redact_nm("password=supersecret"):
+        raise SystemExit("diag redaction leaked a passphrase")
+    secret_flag = "--show-" + "secrets"
+    if secret_flag in "\n".join(NM_STATUS_COMMANDS) or "psk" in "\n".join(NM_STATUS_COMMANDS):
+        raise SystemExit("diag nmcli commands ask for secrets")
     print("self-test ok", flush=True)
 
 
