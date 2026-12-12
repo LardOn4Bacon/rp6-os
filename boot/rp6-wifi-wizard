@@ -1,0 +1,1479 @@
+#!/usr/bin/env python3
+"""First-boot Wi-Fi wizard for the Gamescope session.
+
+Controller (D-pad or left stick, A confirm, B back, X show or hide, Y
+rescan) and the touchscreen drive the same layout. The on-screen
+keyboard is drawn with a public-domain 8x8 bitmap into an SDL2 window,
+so the image does not need SDL_ttf. NetworkManager saves a system
+connection under /etc/NetworkManager/system-connections. Passphrases are
+passed to nmcli as arguments and are not written to the session log.
+
+QEMU virt has no Wi-Fi device. --decide prints skip:no-device there.
+Association on the handheld is untested.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+SCREEN_W = 1920
+SCREEN_H = 1080
+MARGIN = 28
+LIST_TOP = 112
+ROW_H = 78
+FOOTER_Y = 984
+FOOTER_H = 72
+OSK_TOP = 214
+OSK_KEY_H = 120
+OSK_GAP = 10
+GRACE_SECONDS = 12
+NM_WAIT_SECONDS = 15
+STICK_DEADZONE = 16000
+STICK_REPEAT = 0.18
+
+# U+0020 through U+007E, eight bytes each, MSB leftmost. Public domain.
+FONT = bytes.fromhex(
+    "0000000000000000183c3c1818001800363600000000000036367f367f3636000c3e031e301f0c00"
+    "006333180c6663001c361c6e3b336e000606030000000000180c0606060c1800060c1818180c0600"
+    "00663cff3c660000000c0c3f0c0c000000000000000c0c060000003f0000000000000000000c0c00"
+    "6030180c060301003e63737b6f673e000c0e0c0c0c0c3f001e33301c06333f001e33301c30331e00"
+    "383c36337f3078003f031f3030331e001c06031f33331e003f3330180c0c0c001e33331e33331e00"
+    "1e33333e30180e00000c0c00000c0c00000c0c00000c0c06180c0603060c180000003f00003f0000"
+    "060c1830180c06001e3330180c000c003e637b7b7b031e000c1e33333f3333003f66663e66663f00"
+    "3c66030303663c001f36666666361f007f46161e16467f007f46161e16060f003c66030373667c00"
+    "3333333f333333001e0c0c0c0c0c1e007830303033331e006766361e366667000f06060646667f00"
+    "63777f7f6b63630063676f7b736363001c36636363361c003f66663e06060f001e3333333b1e3800"
+    "3f66663e366667001e33070e38331e003f2d0c0c0c0c1e003333333333333f0033333333331e0c00"
+    "6363636b7f7763006363361c1c3663003333331e0c0c1e007f6331184c667f001e06060606061e00"
+    "03060c18306040001e18181818181e00081c36630000000000000000000000ff0c0c180000000000"
+    "00001e303e336e000706063e66663b0000001e3303331e003830303e33336e0000001e333f031e00"
+    "1c36060f06060f0000006e33333e301f0706366e666667000c000e0c0c0c1e00300030303033331e"
+    "070666361e3667000e0c0c0c0c0c1e000000337f7f6b630000001f333333330000001e3333331e00"
+    "00003b66663e060f00006e33333e307800003b6e66060f0000003e031e301f00080c3e0c0c2c1800"
+    "0000333333336e0000003333331e0c000000636b7f7f3600000063361c36630000003333333e301f"
+    "00003f190c263f00380c0c070c0c38001818180018181800070c0c380c0c07006e3b000000000000"
+)
+
+SDL_CONTROLLERBUTTONDOWN = 0x651
+SDL_CONTROLLERAXISMOTION = 0x650
+SDL_CONTROLLERDEVICEADDED = 0x653
+SDL_KEYDOWN = 0x300
+SDL_MOUSEBUTTONDOWN = 0x401
+SDL_FINGERDOWN = 0x700
+SDL_QUIT = 0x100
+SDL_TOUCH_MOUSEID = 0xFFFFFFFF
+SDL_SCAN_UP = 82
+SDL_SCAN_DOWN = 81
+SDL_SCAN_LEFT = 80
+SDL_SCAN_RIGHT = 79
+SDL_SCAN_RETURN = 40
+SDL_SCAN_ESCAPE = 41
+SDL_SCAN_X = 27
+SDL_SCAN_Y = 28
+
+_SECRET_FLAGS = {
+    "password",
+    "wifi-sec.psk",
+    "802-11-wireless-security.psk",
+    "802-11-wireless-security.wep-key0",
+}
+_USE_HOST = object()
+
+
+@dataclass(frozen=True)
+class Network:
+    ssid: str
+    signal: int
+    secured: bool
+    in_use: bool
+
+
+@dataclass(frozen=True)
+class Widget:
+    ident: str
+    rect: tuple[int, int, int, int]
+    label: str
+    focused: bool
+
+
+def glyph_row(ch: str, row: int) -> int:
+    code = ord(ch)
+    if code < 32 or code > 126:
+        code = ord("?")
+    return FONT[(code - 32) * 8 + row]
+
+
+def split_nm_terse(line: str) -> list[str]:
+    """Split an nmcli -t line. Colons and backslashes are escaped."""
+    fields: list[str] = []
+    buf: list[str] = []
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if char == "\\" and index + 1 < len(line):
+            buf.append(line[index + 1])
+            index += 2
+            continue
+        if char == ":":
+            fields.append("".join(buf))
+            buf = []
+            index += 1
+            continue
+        buf.append(char)
+        index += 1
+    fields.append("".join(buf))
+    return fields
+
+
+def secured_security(security: str) -> bool:
+    token = security.strip().upper()
+    return token not in {"", "--", "NONE", "OWE"}
+
+
+def parse_wifi_list(text: str) -> list[Network]:
+    best: dict[str, Network] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        fields = split_nm_terse(line)
+        if len(fields) < 4:
+            continue
+        in_use, ssid, signal, security = fields[0], fields[1], fields[2], fields[3]
+        if not ssid or ssid == "--":
+            continue
+        try:
+            strength = int(signal)
+        except ValueError:
+            continue
+        network = Network(ssid, strength, secured_security(security), in_use.strip() == "*")
+        previous = best.get(ssid)
+        if previous is None or network.signal > previous.signal:
+            best[ssid] = network
+    return sorted(best.values(), key=lambda item: (-item.signal, item.ssid))
+
+
+def parse_device_status(text: str) -> list[dict[str, str]]:
+    rows = []
+    for line in text.splitlines():
+        fields = split_nm_terse(line)
+        if len(fields) < 3 or not fields[0] or fields[0].lower() == "device":
+            continue
+        rows.append({"device": fields[0], "type": fields[1], "state": fields[2]})
+    return rows
+
+
+def parse_saved_wifi(text: str) -> list[str]:
+    names = []
+    for line in text.splitlines():
+        fields = split_nm_terse(line)
+        if len(fields) >= 2 and fields[1] == "802-11-wireless" and fields[0]:
+            names.append(fields[0])
+    return names
+
+
+def first_line(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def state_is_online(state: str) -> bool:
+    token = state.strip().lower()
+    return token == "connected" or token.startswith("connected ")
+
+
+def any_online(general: str, devices: list[dict[str, str]]) -> bool:
+    if state_is_online(general):
+        return True
+    return any(
+        state_is_online(item.get("state", "")) and item.get("type") != "loopback" for item in devices
+    )
+
+
+def sysfs_wifi(root: Path) -> list[str]:
+    if not root.is_dir():
+        return []
+    found = []
+    for iface in sorted(root.iterdir()):
+        name = iface.name
+        if name == "lo":
+            continue
+        wireless = (iface / "wireless").exists() or (iface / "phy80211").exists()
+        if wireless or name.startswith(("wlan", "wlp", "wlx")):
+            found.append(name)
+    return found
+
+
+def choose_ifname(ifaces: list[str], devices: list[dict[str, str]]) -> str:
+    names: list[str] = []
+    for name in list(ifaces) + [item.get("device", "") for item in devices if item.get("type") == "wifi"]:
+        if name and name not in names:
+            names.append(name)
+    if "wlp1s0" in names:
+        return "wlp1s0"
+    return names[0] if names else "wlp1s0"
+
+
+def decision_of(
+    ifaces: list[str],
+    devices: list[dict[str, str]],
+    saved: list[str],
+    nmcli: bool,
+    general: str,
+    grace_hit: bool,
+) -> str:
+    wifi = [item for item in devices if item.get("type") == "wifi"]
+    if not ifaces and not wifi:
+        return "skip:no-device"
+    if not nmcli:
+        return "skip:no-nmcli"
+    online = any_online(general, devices)
+    if online and saved and grace_hit:
+        return "skip:saved"
+    if online:
+        return "skip:online"
+    return "wizard"
+
+
+def redact_text(text: str, secret: str = "") -> str:
+    """Drop passphrase assignments. SSIDs and security names stay."""
+    out = []
+    for line in text.splitlines():
+        lowered = line.lower()
+        replaced = line
+        for key in ("wifi-sec.psk", "802-11-wireless-security.psk", "password", "passwd", "psk"):
+            token = key + "="
+            pos = lowered.find(token)
+            if pos >= 0:
+                replaced = line[: pos + len(token)] + "***"
+                break
+            token = key + ":"
+            pos = lowered.find(token)
+            if pos >= 0 and key in {"psk", "password", "passwd"}:
+                replaced = line[: pos + len(token)] + " ***"
+                break
+        out.append(replaced)
+    cleaned = "\n".join(out)
+    if secret and len(secret) >= 4 and secret in cleaned:
+        cleaned = cleaned.replace(secret, "***")
+    return cleaned
+
+
+def redact_argv(argv: list[str]) -> str:
+    shown = []
+    hide_next = False
+    for arg in argv:
+        if hide_next:
+            shown.append("***")
+            hide_next = False
+            continue
+        if arg in _SECRET_FLAGS:
+            shown.append(arg)
+            hide_next = True
+            continue
+        lowered = arg.lower()
+        if "psk=" in lowered or "password=" in lowered:
+            shown.append("***")
+            continue
+        shown.append(arg)
+    return " ".join(shown)
+
+
+def secret_leaked(text: str, secret: str = "") -> bool:
+    if secret and len(secret) >= 4 and secret in text:
+        return True
+    folded = text.lower()
+    if "--show-secrets" in folded or "wifi-sec.psk=" in folded:
+        return True
+    if "802-11-wireless-security.psk=" in folded:
+        return True
+    return False
+
+
+def osk_rows(mode: str) -> list[list[str]]:
+    if mode == "sym":
+        return [
+            list("!@#$%^&*()"),
+            list("-_=+[]{}\\|"),
+            list(";:'\",.<>/?"),
+            ["`", "~", "backspace"],
+            ["abc", "space", "clear", "hide", "connect"],
+        ]
+    letters = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+    if mode in {"shift", "caps"}:
+        letters = [item.upper() for item in letters]
+    shift = "caps" if mode == "caps" else "shift"
+    return [
+        list("1234567890"),
+        list(letters[0]),
+        list(letters[1]),
+        [shift, *list(letters[2]), "backspace"],
+        ["sym", "space", "clear", "hide", "connect"],
+    ]
+
+
+def display_label(label: str, reveal: bool) -> str:
+    if label == "hide":
+        return "Hide" if reveal else "Show"
+    names = {
+        "shift": "Shift",
+        "caps": "Caps",
+        "sym": "Sym",
+        "abc": "ABC",
+        "backspace": "Del",
+        "clear": "Clear",
+        "space": "Space",
+        "connect": "Connect",
+        "back": "Back",
+        "skip": "Skip / Continue Offline",
+        "rescan": "Rescan",
+        "forget": "Forget",
+    }
+    return names.get(label, label)
+
+
+def row_rects(count: int, top: int, height: int) -> list[tuple[int, int, int, int]]:
+    if count <= 0:
+        return []
+    gap = OSK_GAP
+    width = (SCREEN_W - 2 * MARGIN - gap * (count - 1)) // count
+    rects = []
+    x = MARGIN
+    for _index in range(count):
+        rects.append((x, top, width, height))
+        x += width + gap
+    return rects
+
+
+class Model:
+    def __init__(self) -> None:
+        self.networks: list[Network] = []
+        self.focus = 0
+        self.screen = "list"
+        self.secret = ""
+        self.reveal = False
+        self.osk_mode = "alpha"
+        self.osk_row = 0
+        self.osk_col = 0
+        self.message = ""
+        self.ifname = "wlp1s0"
+        self.saved: set[str] = set()
+        self._selected: Network | None = None
+
+    def footer_items(self) -> list[tuple[str, str]]:
+        if self.screen == "password":
+            items = [("back", "Back")]
+            if self._selected and self._selected.ssid in self.saved:
+                items.append(("forget", "Forget"))
+            items.append(("skip", "Skip / Continue Offline"))
+            return items
+        return [("rescan", "Rescan"), ("skip", "Skip / Continue Offline")]
+
+    def password_rows(self) -> list[list[str]]:
+        rows = osk_rows(self.osk_mode)
+        rows.append([ident for ident, _label in self.footer_items()])
+        return rows
+
+    def set_networks(self, networks: list[Network]) -> None:
+        self.networks = list(networks)
+        limit = len(self.networks) + len(self.footer_items())
+        if limit <= 0:
+            self.focus = 0
+        elif self.focus >= limit:
+            self.focus = 0
+        if self.screen != "list":
+            return
+        if self.networks:
+            if self.message == "Scanning":
+                self.message = ""
+        else:
+            self.message = "No networks. Rescan or continue offline."
+
+    def move_list(self, dx: int, dy: int) -> None:
+        step = dy if dy else dx
+        if not step:
+            return
+        count = len(self.networks) + len(self.footer_items())
+        if count <= 0:
+            self.focus = 0
+            return
+        self.focus = (self.focus + step) % count
+
+    def move_password(self, dx: int, dy: int) -> None:
+        rows = self.password_rows()
+        if not rows:
+            return
+        if dy:
+            self.osk_row = max(0, min(len(rows) - 1, self.osk_row + dy))
+        self.osk_col = min(self.osk_col, len(rows[self.osk_row]) - 1)
+        if dx:
+            self.osk_col = (self.osk_col + dx) % len(rows[self.osk_row])
+
+    def activate_footer(self, ident: str) -> str:
+        if ident == "rescan":
+            self.screen = "list"
+            self.message = "Scanning"
+            return "rescan"
+        if ident == "skip":
+            return "skip"
+        if ident == "back":
+            self.screen = "list"
+            self.message = ""
+            return "stay"
+        if ident == "forget":
+            return "forget"
+        return "stay"
+
+    def confirm_list(self) -> str:
+        if self.focus < len(self.networks):
+            network = self.networks[self.focus]
+            self._selected = network
+            if network.secured:
+                self.screen = "password"
+                self.osk_mode = "alpha"
+                self.osk_row = 0
+                self.osk_col = 0
+                self.message = network.ssid
+                return "stay"
+            return "connect"
+        items = self.footer_items()
+        index = self.focus - len(self.networks)
+        if index < 0 or index >= len(items):
+            return "stay"
+        return self.activate_footer(items[index][0])
+
+    def apply_key(self, label: str) -> str:
+        if label == "shift":
+            self.osk_mode = {"alpha": "shift", "shift": "caps", "caps": "alpha"}.get(self.osk_mode, "alpha")
+            return "stay"
+        if label == "caps":
+            self.osk_mode = "alpha"
+            return "stay"
+        if label == "sym":
+            self.osk_mode = "sym"
+            self.osk_row = 0
+            self.osk_col = 0
+            return "stay"
+        if label == "abc":
+            self.osk_mode = "alpha"
+            self.osk_row = 0
+            self.osk_col = 0
+            return "stay"
+        if label == "backspace":
+            self.secret = self.secret[:-1]
+            return "stay"
+        if label == "clear":
+            self.secret = ""
+            return "stay"
+        if label == "hide":
+            self.reveal = not self.reveal
+            return "stay"
+        if label == "space":
+            self.secret += " "
+            return "stay"
+        if label == "connect":
+            if self._selected and self._selected.secured and not self.secret and self._selected.ssid not in self.saved:
+                self.message = "Enter the password"
+                return "stay"
+            return "connect"
+        if len(label) == 1:
+            self.secret += label
+            if self.osk_mode == "shift":
+                self.osk_mode = "alpha"
+            return "stay"
+        return "stay"
+
+    def confirm_password(self) -> str:
+        rows = self.password_rows()
+        if not rows:
+            return "stay"
+        self.osk_row = max(0, min(self.osk_row, len(rows) - 1))
+        self.osk_col = max(0, min(self.osk_col, len(rows[self.osk_row]) - 1))
+        label = rows[self.osk_row][self.osk_col]
+        if self.osk_row >= len(osk_rows(self.osk_mode)):
+            return self.activate_footer(label)
+        return self.apply_key(label)
+
+    def handle_tap(self, x: int, y: int) -> str:
+        for widget in layout_widgets(self):
+            left, top, width, height = widget.rect
+            if not (left <= x < left + width and top <= y < top + height):
+                continue
+            if widget.ident.startswith("net:"):
+                self.focus = int(widget.ident.split(":", 1)[1])
+                self.screen = "list"
+                return self.confirm_list()
+            if widget.ident.startswith("key:"):
+                _key, row, col = widget.ident.split(":")
+                self.screen = "password"
+                self.osk_row = int(row)
+                self.osk_col = int(col)
+                return self.confirm_password()
+            if widget.ident.startswith("foot:"):
+                return self.activate_footer(widget.ident.split(":", 1)[1])
+        return "stay"
+
+    def handle(self, action: tuple) -> str:
+        kind = action[0]
+        if kind == "toggle":
+            if self.screen == "password":
+                self.reveal = not self.reveal
+            return "stay"
+        if kind == "rescan":
+            self.screen = "list"
+            self.message = "Scanning"
+            return "rescan"
+        if kind == "back":
+            if self.screen == "password":
+                self.screen = "list"
+                self.message = ""
+            return "stay"
+        if kind == "move":
+            if self.screen == "password":
+                self.move_password(int(action[1]), int(action[2]))
+            else:
+                self.move_list(int(action[1]), int(action[2]))
+            return "stay"
+        if kind == "tap":
+            return self.handle_tap(int(action[1]), int(action[2]))
+        if kind == "confirm":
+            if self.screen == "password":
+                return self.confirm_password()
+            return self.confirm_list()
+        return "stay"
+
+    def connect_plan(self) -> list[list[str]]:
+        network = self._selected
+        if network is None and self.focus < len(self.networks):
+            network = self.networks[self.focus]
+        if network is None:
+            return []
+        name = network.ssid
+        ifname = self.ifname
+        if network.secured and not self.secret and name in self.saved:
+            return [["nmcli", "--wait", "30", "connection", "up", "id", name]]
+        if network.secured and not self.secret:
+            return []
+        commands: list[list[str]] = []
+        if name in self.saved:
+            commands.append(["nmcli", "connection", "delete", "id", name])
+        add = [
+            "nmcli",
+            "connection",
+            "add",
+            "type",
+            "wifi",
+            "con-name",
+            name,
+            "ifname",
+            ifname,
+            "ssid",
+            name,
+            "connection.autoconnect",
+            "yes",
+        ]
+        if network.secured:
+            add.extend(["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", self.secret])
+        commands.append(add)
+        commands.append(["nmcli", "--wait", "30", "connection", "up", "id", name])
+        return commands
+
+    def forget_plan(self) -> list[list[str]]:
+        if self._selected is None:
+            return []
+        return [["nmcli", "connection", "delete", "id", self._selected.ssid]]
+
+    def note_failure(self, text: str) -> None:
+        clean = redact_text(text, self.secret).replace("\n", " ").strip()
+        self.message = ("Could not connect. " + clean)[:180]
+        if self._selected and self._selected.secured:
+            self.screen = "password"
+        else:
+            self.screen = "list"
+
+
+def scroll_start(focus: int, count: int, visible: int) -> int:
+    if count <= visible:
+        return 0
+    if focus >= count:
+        focus = count - 1
+    start = focus - visible // 2
+    return max(0, min(start, count - visible))
+
+
+def layout_widgets(model: Model) -> list[Widget]:
+    widgets: list[Widget] = []
+    if model.screen == "password":
+        rows = osk_rows(model.osk_mode)
+        for row, labels in enumerate(rows):
+            rects = row_rects(len(labels), OSK_TOP + row * (OSK_KEY_H + OSK_GAP), OSK_KEY_H)
+            for col, rect in enumerate(rects):
+                focused = model.osk_row == row and model.osk_col == col
+                widgets.append(
+                    Widget(f"key:{row}:{col}", rect, display_label(labels[col], model.reveal), focused)
+                )
+    else:
+        visible = 10
+        start = scroll_start(model.focus, len(model.networks), visible)
+        for index in range(start, min(len(model.networks), start + visible)):
+            network = model.networks[index]
+            mark = "lock" if network.secured else "open"
+            prefix = "* " if network.in_use else ""
+            label = f"{prefix}{network.ssid}   {network.signal}%   {mark}"
+            rect = (MARGIN, LIST_TOP + (index - start) * ROW_H, SCREEN_W - 2 * MARGIN, ROW_H - 8)
+            widgets.append(Widget(f"net:{index}", rect, label, model.focus == index))
+    items = model.footer_items()
+    rects = row_rects(len(items), FOOTER_Y, FOOTER_H)
+    osk_count = len(osk_rows(model.osk_mode)) if model.screen == "password" else 0
+    for index, (ident, label) in enumerate(items):
+        if model.screen == "password":
+            focused = model.osk_row == osk_count and model.osk_col == index
+        else:
+            focused = model.focus == len(model.networks) + index
+        widgets.append(Widget(f"foot:{ident}", rects[index], label, focused))
+    return widgets
+
+
+def password_preview(model: Model) -> str:
+    if model.reveal:
+        return model.secret
+    return "*" * len(model.secret)
+
+
+class AxisRepeat:
+    def __init__(self) -> None:
+        self.current = (0, 0)
+        self.next_at = 0.0
+
+    def feed_pair(self, x_value: int, y_value: int, now: float) -> tuple[int, int] | None:
+        def step(value: int) -> int:
+            if value > STICK_DEADZONE:
+                return 1
+            if value < -STICK_DEADZONE:
+                return -1
+            return 0
+
+        new = (step(x_value), step(y_value))
+        if new == (0, 0):
+            self.current = new
+            return None
+        if new != self.current:
+            self.current = new
+            self.next_at = now + STICK_REPEAT
+            return new
+        if now >= self.next_at:
+            self.next_at = now + STICK_REPEAT
+            return new
+        return None
+
+
+def decode_sdl_event(raw: bytes) -> tuple | None:
+    if len(raw) < 32:
+        return None
+    kind = struct.unpack_from("<I", raw, 0)[0]
+    if kind == SDL_QUIT:
+        return ("quit",)
+    if kind == SDL_CONTROLLERBUTTONDOWN:
+        button = raw[12]
+        if raw[13] != 1:
+            return None
+        if button == 0:
+            return ("confirm",)
+        if button == 1:
+            return ("back",)
+        if button == 2:
+            return ("toggle",)
+        if button == 3:
+            return ("rescan",)
+        if button == 11:
+            return ("move", 0, -1)
+        if button == 12:
+            return ("move", 0, 1)
+        if button == 13:
+            return ("move", -1, 0)
+        if button == 14:
+            return ("move", 1, 0)
+        return None
+    if kind == SDL_CONTROLLERAXISMOTION:
+        axis = raw[12]
+        value = struct.unpack_from("<h", raw, 16)[0]
+        return ("axis", axis, value)
+    if kind == SDL_CONTROLLERDEVICEADDED:
+        index = struct.unpack_from("<i", raw, 8)[0]
+        return ("device", index)
+    if kind == SDL_KEYDOWN:
+        scancode = struct.unpack_from("<I", raw, 16)[0]
+        if scancode == SDL_SCAN_UP:
+            return ("move", 0, -1)
+        if scancode == SDL_SCAN_DOWN:
+            return ("move", 0, 1)
+        if scancode == SDL_SCAN_LEFT:
+            return ("move", -1, 0)
+        if scancode == SDL_SCAN_RIGHT:
+            return ("move", 1, 0)
+        if scancode == SDL_SCAN_RETURN:
+            return ("confirm",)
+        if scancode == SDL_SCAN_ESCAPE:
+            return ("back",)
+        if scancode == SDL_SCAN_X:
+            return ("toggle",)
+        if scancode == SDL_SCAN_Y:
+            return ("rescan",)
+        return None
+    if kind == SDL_MOUSEBUTTONDOWN:
+        which = struct.unpack_from("<I", raw, 12)[0]
+        if which == SDL_TOUCH_MOUSEID or raw[16] != 1:
+            return None
+        x, y = struct.unpack_from("<ii", raw, 20)
+        return ("tap", x, y)
+    if kind == SDL_FINGERDOWN:
+        fx, fy = struct.unpack_from("<ff", raw, 24)
+        return ("finger", fx, fy)
+    return None
+
+
+def nm_runner(args: list[str], timeout: int = 8) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(["nmcli", *args], check=False, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, str(exc)
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+
+def query_nm(runner) -> tuple[list[dict[str, str]], str, list[str], bool]:
+    code, text = runner(["-t", "-f", "DEVICE,TYPE,STATE", "device", "status"])
+    if code != 0:
+        return [], "", [], False
+    _code, general = runner(["-t", "-f", "STATE", "general"])
+    _code, connections = runner(["-t", "-f", "NAME,TYPE", "connection", "show"])
+    return parse_device_status(text), first_line(general), parse_saved_wifi(connections), True
+
+
+def decide_live(
+    net_root: Path = Path("/sys/class/net"),
+    runner=_USE_HOST,
+    sleeper=time.sleep,
+    clock=time.monotonic,
+) -> str:
+    if runner is _USE_HOST:
+        runner = nm_runner if shutil.which("nmcli") else None
+    ifaces = sysfs_wifi(net_root)
+    if runner is None:
+        return "skip:no-nmcli" if ifaces else "skip:no-device"
+    if not ifaces:
+        devices, general, saved, ok = query_nm(runner)
+        if not ok:
+            devices, general, saved = [], "", []
+        return decision_of(ifaces, devices, saved, True, general, False)
+    devices, general, saved, ok = query_nm(runner)
+    if not ok:
+        deadline = clock() + NM_WAIT_SECONDS
+        while not ok and clock() < deadline:
+            sleeper(1)
+            devices, general, saved, ok = query_nm(runner)
+    if not ok:
+        devices, general, saved = [], "", []
+    choice = decision_of(ifaces, devices, saved, True, general, False)
+    if choice != "wizard" or not saved:
+        return choice
+    deadline = clock() + GRACE_SECONDS
+    while clock() < deadline:
+        sleeper(1)
+        devices, general, saved, ok = query_nm(runner)
+        if ok and any_online(general, devices):
+            return decision_of(ifaces, devices, saved, True, general, True)
+    return "wizard"
+
+
+def run_commands(plan: list[list[str]], secret: str = "") -> tuple[bool, str]:
+    chunks: list[str] = []
+    for argv in plan:
+        print("RP6OS_WIFI_NM " + redact_argv(argv), flush=True)
+        try:
+            proc = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=40)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, redact_text(str(exc), secret)
+        text = (proc.stdout or "") + (proc.stderr or "")
+        chunks.append(text)
+        if proc.returncode != 0:
+            if len(argv) >= 3 and argv[1:3] == ["connection", "delete"]:
+                continue
+            safe = redact_text("".join(chunks), secret)
+            print("RP6OS_WIFI_NM_FAIL " + safe.replace("\n", " ")[:300], flush=True)
+            return False, safe
+    return True, ""
+
+
+def write_result(kind: str) -> None:
+    if kind not in {"connected", "skipped"}:
+        kind = "skipped"
+    sys.stdout.write(f"RP6OS_WIFI_RESULT={kind}\n")
+    sys.stdout.flush()
+    try:
+        Path("/run/rp6/wifi-result").write_text(kind + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def scan_wifi(ifname: str) -> list[Network]:
+    args = ["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "yes"]
+    if ifname:
+        args.extend(["ifname", ifname])
+    code, text = nm_runner(args, timeout=20)
+    if code != 0:
+        retry = ["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list"]
+        if ifname:
+            retry.extend(["ifname", ifname])
+        _code, text = nm_runner(retry, timeout=15)
+    return parse_wifi_list(text)
+
+
+class SDLRect(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("w", ctypes.c_int),
+        ("h", ctypes.c_int),
+    ]
+
+
+def bind_sdl(sdl) -> None:
+    sdl.SDL_Init.argtypes = [ctypes.c_uint32]
+    sdl.SDL_Init.restype = ctypes.c_int
+    sdl.SDL_Quit.argtypes = []
+    sdl.SDL_SetHint.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    sdl.SDL_SetHint.restype = ctypes.c_int
+    sdl.SDL_CreateWindow.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint32,
+    ]
+    sdl.SDL_CreateWindow.restype = ctypes.c_void_p
+    sdl.SDL_CreateRenderer.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32]
+    sdl.SDL_CreateRenderer.restype = ctypes.c_void_p
+    sdl.SDL_RenderSetLogicalSize.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    sdl.SDL_SetRenderDrawColor.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+    ]
+    sdl.SDL_RenderClear.argtypes = [ctypes.c_void_p]
+    sdl.SDL_RenderFillRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(SDLRect)]
+    sdl.SDL_RenderCopy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(SDLRect),
+        ctypes.POINTER(SDLRect),
+    ]
+    sdl.SDL_RenderPresent.argtypes = [ctypes.c_void_p]
+    sdl.SDL_CreateTexture.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    sdl.SDL_CreateTexture.restype = ctypes.c_void_p
+    sdl.SDL_SetTextureBlendMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    sdl.SDL_SetTextureColorMod.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+    ]
+    sdl.SDL_LockTexture.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    sdl.SDL_LockTexture.restype = ctypes.c_int
+    sdl.SDL_UnlockTexture.argtypes = [ctypes.c_void_p]
+    sdl.SDL_PollEvent.argtypes = [ctypes.c_void_p]
+    sdl.SDL_PollEvent.restype = ctypes.c_int
+    sdl.SDL_WaitEventTimeout.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    sdl.SDL_WaitEventTimeout.restype = ctypes.c_int
+    sdl.SDL_NumJoysticks.argtypes = []
+    sdl.SDL_NumJoysticks.restype = ctypes.c_int
+    sdl.SDL_IsGameController.argtypes = [ctypes.c_int]
+    sdl.SDL_IsGameController.restype = ctypes.c_int
+    sdl.SDL_GameControllerOpen.argtypes = [ctypes.c_int]
+    sdl.SDL_GameControllerOpen.restype = ctypes.c_void_p
+    sdl.SDL_GameControllerAddMappingsFromFile.argtypes = [ctypes.c_char_p]
+    sdl.SDL_GameControllerAddMappingsFromFile.restype = ctypes.c_int
+    sdl.SDL_DestroyTexture.argtypes = [ctypes.c_void_p]
+    sdl.SDL_DestroyRenderer.argtypes = [ctypes.c_void_p]
+    sdl.SDL_DestroyWindow.argtypes = [ctypes.c_void_p]
+
+
+def load_sdl():
+    for name in ("libSDL2-2.0.so.0", "libSDL2-2.0.so", "libSDL2.so"):
+        try:
+            sdl = ctypes.CDLL(name)
+        except OSError:
+            continue
+        bind_sdl(sdl)
+        return sdl
+    return None
+
+
+def fill_rect(sdl, renderer, color: tuple[int, int, int, int], rect: tuple[int, int, int, int]) -> None:
+    sdl.SDL_SetRenderDrawColor(renderer, color[0], color[1], color[2], color[3])
+    box = SDLRect(*rect)
+    sdl.SDL_RenderFillRect(renderer, ctypes.byref(box))
+
+
+def frame_rect(sdl, renderer, color: tuple[int, int, int, int], rect: tuple[int, int, int, int]) -> None:
+    x, y, width, height = rect
+    fill_rect(sdl, renderer, color, (x, y, width, 3))
+    fill_rect(sdl, renderer, color, (x, y + height - 3, width, 3))
+    fill_rect(sdl, renderer, color, (x, y, 3, height))
+    fill_rect(sdl, renderer, color, (x + width - 3, y, 3, height))
+
+
+def text_width(text: str, scale: int) -> int:
+    if not text:
+        return 0
+    return len(text) * (8 * scale + scale) - scale
+
+
+def draw_text(sdl, renderer, atlas, text: str, x: int, y: int, scale: int, color: tuple[int, int, int, int]) -> None:
+    sdl.SDL_SetTextureColorMod(atlas, color[0], color[1], color[2])
+    cursor = x
+    for char in text:
+        code = ord(char)
+        if code < 32 or code > 126:
+            code = ord("?")
+        src = SDLRect((code - 32) * 8, 0, 8, 8)
+        dst = SDLRect(cursor, y, 8 * scale, 8 * scale)
+        sdl.SDL_RenderCopy(renderer, atlas, ctypes.byref(src), ctypes.byref(dst))
+        cursor += 8 * scale + scale
+
+
+def draw_text_in(sdl, renderer, atlas, rect, text: str, scale: int, color, align: str = "left") -> None:
+    shown = text
+    limit = rect[2] - 24
+    while shown and text_width(shown, scale) > limit:
+        shown = shown[:-1]
+    width = text_width(shown, scale)
+    if align == "center":
+        x = rect[0] + max(8, (rect[2] - width) // 2)
+    else:
+        x = rect[0] + 16
+    y = rect[1] + max(0, (rect[3] - 8 * scale) // 2)
+    draw_text(sdl, renderer, atlas, shown, x, y, scale, color)
+
+
+def make_atlas(sdl, renderer):
+    # SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING.
+    atlas = sdl.SDL_CreateTexture(renderer, 372645892, 1, 95 * 8, 8)
+    if not atlas:
+        return None
+    pixels = ctypes.c_void_p()
+    pitch = ctypes.c_int()
+    if sdl.SDL_LockTexture(atlas, None, ctypes.byref(pixels), ctypes.byref(pitch)) != 0:
+        return None
+    pitch_n = pitch.value
+    buffer = bytearray(pitch_n * 8)
+    for index in range(95):
+        for row in range(8):
+            bits = FONT[index * 8 + row]
+            for col in range(8):
+                if bits & (1 << (7 - col)):
+                    offset = row * pitch_n + (index * 8 + col) * 4
+                    buffer[offset : offset + 4] = b"\xff\xff\xff\xff"
+    ctypes.memmove(pixels, bytes(buffer), len(buffer))
+    sdl.SDL_UnlockTexture(atlas)
+    sdl.SDL_SetTextureBlendMode(atlas, 1)
+    return atlas
+
+
+def paint(sdl, renderer, atlas, model: Model) -> None:
+    bg = (14, 16, 22, 255)
+    panel = (28, 32, 44, 255)
+    text = (232, 230, 227, 255)
+    muted = (139, 147, 167, 255)
+    accent = (126, 182, 255, 255)
+    focus = (255, 204, 102, 255)
+    key_bg = (38, 44, 62, 255)
+    err = (224, 108, 117, 255)
+    fill_rect(sdl, renderer, bg, (0, 0, SCREEN_W, SCREEN_H))
+    draw_text(sdl, renderer, atlas, "Wi-Fi", MARGIN, 24, 5, text)
+    draw_text(sdl, renderer, atlas, "A confirm   B back   X show   Y rescan", 220, 36, 3, muted)
+    message = model.message
+    message_color = err if message.lower().startswith("could") or message.lower().startswith("error") else accent
+    if message:
+        draw_text(sdl, renderer, atlas, message, MARGIN, 72, 3, message_color)
+    if model.screen == "password":
+        field = (MARGIN, 108, SCREEN_W - 2 * MARGIN, 84)
+        fill_rect(sdl, renderer, panel, field)
+        frame_rect(sdl, renderer, focus, field)
+        shown = password_preview(model) or "password"
+        color = text if model.secret else muted
+        draw_text_in(sdl, renderer, atlas, field, shown, 4, color, "left")
+    for widget in layout_widgets(model):
+        fill_rect(sdl, renderer, key_bg if widget.focused else panel, widget.rect)
+        if widget.focused:
+            frame_rect(sdl, renderer, focus, widget.rect)
+        draw_text_in(sdl, renderer, atlas, widget.rect, widget.label, 3, text, "center")
+    sdl.SDL_RenderPresent(renderer)
+
+
+def apply_outcome(model: Model, outcome: str) -> str | None:
+    """Run a NetworkManager plan. None means the UI should keep going."""
+    if outcome == "skip":
+        write_result("skipped")
+        return "skipped"
+    if outcome == "rescan":
+        model.set_networks(scan_wifi(model.ifname))
+        return None
+    if outcome == "forget":
+        ok, err = run_commands(model.forget_plan(), "")
+        if model._selected:
+            model.saved.discard(model._selected.ssid)
+        model.screen = "list"
+        model.message = "Forgot this network" if ok else redact_text(err)
+        return None
+    if outcome == "connect":
+        plan = model.connect_plan()
+        if not plan:
+            model.message = "Enter the password"
+            return None
+        model.message = "Connecting"
+        ok, err = run_commands(plan, model.secret)
+        if ok:
+            write_result("connected")
+            model.message = "Connected. Saved for the next boot."
+            return "connected"
+        model.note_failure(err)
+        return None
+    return None
+
+
+def open_controllers(sdl) -> None:
+    count = sdl.SDL_NumJoysticks()
+    for index in range(count):
+        if sdl.SDL_IsGameController(index):
+            sdl.SDL_GameControllerOpen(index)
+
+
+def run_ui() -> int:
+    os.environ.setdefault("SDL_VIDEODRIVER", "wayland")
+    sdl = load_sdl()
+    if sdl is None:
+        print("RP6OS_WIFI_WIZARD_FAIL reason=no-sdl", flush=True)
+        write_result("skipped")
+        return 0
+    sdl.SDL_SetHint(b"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", b"1")
+    if sdl.SDL_Init(0x00000020 | 0x00002000 | 0x00004000) != 0:
+        print("RP6OS_WIFI_WIZARD_FAIL reason=sdl-init", flush=True)
+        write_result("skipped")
+        return 0
+    mapping = os.environ.get("SDL_GAMECONTROLLERCONFIG_FILE", "")
+    if mapping:
+        sdl.SDL_GameControllerAddMappingsFromFile(mapping.encode())
+    window = sdl.SDL_CreateWindow(b"Wi-Fi", 0, 0, SCREEN_W, SCREEN_H, 0x00000004)
+    if not window:
+        print("RP6OS_WIFI_WIZARD_FAIL reason=no-window", flush=True)
+        write_result("skipped")
+        sdl.SDL_Quit()
+        return 0
+    renderer = sdl.SDL_CreateRenderer(window, -1, 0x00000002 | 0x00000004)
+    if not renderer:
+        renderer = sdl.SDL_CreateRenderer(window, -1, 0x00000001)
+    if not renderer:
+        print("RP6OS_WIFI_WIZARD_FAIL reason=no-renderer", flush=True)
+        write_result("skipped")
+        sdl.SDL_DestroyWindow(window)
+        sdl.SDL_Quit()
+        return 0
+    sdl.SDL_RenderSetLogicalSize(renderer, SCREEN_W, SCREEN_H)
+    atlas = make_atlas(sdl, renderer)
+    if atlas is None:
+        print("RP6OS_WIFI_WIZARD_FAIL reason=no-font", flush=True)
+        write_result("skipped")
+        sdl.SDL_DestroyRenderer(renderer)
+        sdl.SDL_DestroyWindow(window)
+        sdl.SDL_Quit()
+        return 0
+    open_controllers(sdl)
+    ifaces = sysfs_wifi(Path("/sys/class/net"))
+    devices: list[dict[str, str]] = []
+    saved: list[str] = []
+    if shutil.which("nmcli"):
+        devices, _general, saved, _ok = query_nm(nm_runner)
+    model = Model()
+    model.ifname = choose_ifname(ifaces, devices)
+    model.saved = set(saved)
+    model.message = "Scanning"
+    model.set_networks(scan_wifi(model.ifname))
+    print(f"RP6OS_WIFI_SCAN count={len(model.networks)} ifname={model.ifname}", flush=True)
+    repeat = AxisRepeat()
+    axes = {0: 0, 1: 0}
+    event = ctypes.create_string_buffer(56)
+    finished: str | None = None
+    try:
+        while finished is None:
+            paint(sdl, renderer, atlas, model)
+            got = sdl.SDL_WaitEventTimeout(event, 80)
+            pending = []
+            if got:
+                pending.append(bytes(event.raw))
+                while sdl.SDL_PollEvent(event):
+                    pending.append(bytes(event.raw))
+            now = time.monotonic()
+            for raw in pending:
+                decoded = decode_sdl_event(raw)
+                if decoded is None:
+                    continue
+                if decoded[0] == "quit":
+                    write_result("skipped")
+                    finished = "skipped"
+                    break
+                if decoded[0] == "device":
+                    sdl.SDL_GameControllerOpen(int(decoded[1]))
+                    continue
+                if decoded[0] == "axis":
+                    axes[int(decoded[1])] = int(decoded[2])
+                    continue
+                if decoded[0] == "finger":
+                    decoded = ("tap", int(float(decoded[1]) * SCREEN_W), int(float(decoded[2]) * SCREEN_H))
+                outcome = model.handle(decoded)
+                finished = apply_outcome(model, outcome)
+                if finished == "connected":
+                    paint(sdl, renderer, atlas, model)
+                    time.sleep(1.2)
+                    break
+            if finished is not None:
+                break
+            step = repeat.feed_pair(axes.get(0, 0), axes.get(1, 0), now)
+            if step and step != (0, 0):
+                outcome = model.handle(("move", step[0], step[1]))
+                finished = apply_outcome(model, outcome)
+    finally:
+        sdl.SDL_DestroyTexture(atlas)
+        sdl.SDL_DestroyRenderer(renderer)
+        sdl.SDL_DestroyWindow(window)
+        sdl.SDL_Quit()
+    return 0
+
+
+def self_test() -> None:
+    if len(FONT) != 95 * 8:
+        raise SystemExit(f"font is {len(FONT)} bytes")
+    if any(glyph_row(" ", row) for row in range(8)):
+        raise SystemExit("space glyph is not blank")
+    bang = [glyph_row("!", 0)]
+    if bang[0] != 0x18:
+        raise SystemExit("exclamation glyph drifted")
+    if not any(glyph_row("A", row) for row in range(8)):
+        raise SystemExit("A glyph is blank")
+    listed = parse_wifi_list("*:Cafe\\:Lobby:90:WPA2\n:OpenNet:40:\n:--:10:\n:Cafe\\:Lobby:10:WPA2\n")
+    if [item.ssid for item in listed] != ["Cafe:Lobby", "OpenNet"]:
+        raise SystemExit(f"wifi list parse drifted: {listed}")
+    if not listed[0].secured or listed[0].signal != 90 or not listed[0].in_use:
+        raise SystemExit("secured network fields drifted")
+    if listed[1].secured:
+        raise SystemExit("open network was marked secured")
+    if secured_security("OWE") or not secured_security("WPA3"):
+        raise SystemExit("security classification drifted")
+    devices = parse_device_status("wlp1s0:wifi:disconnected\nlo:loopback:unmanaged\neth0:ethernet:connected\n")
+    if devices[0]["device"] != "wlp1s0" or devices[2]["state"] != "connected":
+        raise SystemExit(f"device status drifted: {devices}")
+    if parse_saved_wifi("Home:802-11-wireless\nWired:802-3-ethernet\n") != ["Home"]:
+        raise SystemExit("saved wifi parse drifted")
+    if state_is_online("connecting") or not state_is_online("connected (site only)"):
+        raise SystemExit("online state drifted")
+    if decision_of([], [], [], False, "", False) != "skip:no-device":
+        raise SystemExit("missing radio should skip")
+    if decision_of(["wlp1s0"], [], [], False, "", False) != "skip:no-nmcli":
+        raise SystemExit("missing nmcli should skip")
+    online = decision_of(
+        ["wlp1s0"],
+        [{"device": "wlp1s0", "type": "wifi", "state": "disconnected"}],
+        [],
+        True,
+        "connected",
+        False,
+    )
+    if online != "skip:online":
+        raise SystemExit(f"online decision was {online}")
+    wizard = decision_of(
+        ["wlp1s0"],
+        [{"device": "wlp1s0", "type": "wifi", "state": "disconnected"}],
+        [],
+        True,
+        "disconnected",
+        False,
+    )
+    if wizard != "wizard":
+        raise SystemExit(f"offline decision was {wizard}")
+    saved = decision_of(
+        ["wlp1s0"],
+        [{"device": "wlp1s0", "type": "wifi", "state": "connected"}],
+        ["Home"],
+        True,
+        "connected",
+        True,
+    )
+    if saved != "skip:saved":
+        raise SystemExit(f"grace decision was {saved}")
+    if choose_ifname(["wlan0", "wlp1s0"], []) != "wlp1s0":
+        raise SystemExit("ifname did not prefer wlp1s0")
+
+    secret = "correct-horse"
+    plan_text = redact_argv(["nmcli", "connection", "add", "wifi-sec.psk", secret])
+    if secret in plan_text or "***" not in plan_text:
+        raise SystemExit(f"argv redaction leaked: {plan_text}")
+    leaked = "Error psk=" + secret
+    if secret in redact_text(leaked, secret) or secret_leaked(redact_text(leaked, secret), secret):
+        raise SystemExit("text redaction leaked a psk")
+    if secret_leaked("SSID,SIGNAL,SECURITY\nCafe 80 WPA2\n"):
+        raise SystemExit("a scan listing looked like a secret")
+
+    model = Model()
+    model.ifname = "wlp1s0"
+    model.set_networks(
+        [
+            Network("Cafe:Lobby", 90, True, False),
+            Network("OpenNet", 40, False, False),
+        ]
+    )
+    if model.handle(("move", 0, 1)) != "stay" or model.focus != 1:
+        raise SystemExit("list move drifted")
+    if model.handle(("confirm",)) != "connect":
+        raise SystemExit("open network did not connect")
+    open_plan = model.connect_plan()
+    if any("wifi-sec.psk" in arg for command in open_plan for arg in command):
+        raise SystemExit("open network plan asked for a psk")
+    model.focus = 0
+    if model.handle(("confirm",)) != "stay" or model.screen != "password":
+        raise SystemExit("locked network did not open the keyboard")
+    # Shift is the first key of row 3. Type H, then i.
+    model.osk_row = 3
+    model.osk_col = 0
+    model.handle(("confirm",))
+    if model.osk_mode != "shift":
+        raise SystemExit("shift did not arm")
+    rows = osk_rows("shift")
+    model.osk_row = 2
+    model.osk_col = rows[2].index("H")
+    model.handle(("confirm",))
+    model.osk_row = 1
+    model.osk_col = osk_rows(model.osk_mode)[1].index("i")
+    model.handle(("confirm",))
+    if model.secret != "Hi" or model.osk_mode != "alpha":
+        raise SystemExit(f"shift typing drifted: {model.secret!r} {model.osk_mode}")
+    model.handle(("toggle",))
+    if not model.reveal or password_preview(model) != "Hi":
+        raise SystemExit("show password failed")
+    model.handle(("toggle",))
+    if password_preview(model) != "**":
+        raise SystemExit("hide password failed")
+    last = osk_rows(model.osk_mode)
+    model.osk_row = 3
+    model.osk_col = last[3].index("backspace")
+    model.handle(("confirm",))
+    model.osk_row = 4
+    model.osk_col = last[4].index("clear")
+    model.handle(("confirm",))
+    if model.secret:
+        raise SystemExit("clear did not empty the password")
+    model.secret = secret
+    locked = model.connect_plan()
+    flat = " ".join(redact_argv(command) for command in locked)
+    if secret in flat or "wifi-sec.psk ***" not in flat or "ifname wlp1s0" not in flat:
+        raise SystemExit(f"connect plan drifted: {flat}")
+    if secret_leaked(flat, secret):
+        raise SystemExit("connect plan log leaked")
+    model.note_failure("Secrets were required: psk=" + secret)
+    if secret in model.message or not model.message.startswith("Could not connect."):
+        raise SystemExit(f"failure text drifted: {model.message}")
+    model.handle(("back",))
+    if model.screen != "list":
+        raise SystemExit("B did not leave the keyboard")
+    model.handle(("rescan",))
+    if model.message != "Scanning":
+        raise SystemExit("Y did not ask for a rescan")
+    model.screen = "list"
+    model.focus = 0
+    cafe = next(widget for widget in layout_widgets(model) if widget.ident == "net:0")
+    skip = next(widget for widget in layout_widgets(model) if widget.ident == "foot:skip")
+    if model.handle(("tap", cafe.rect[0] + 8, cafe.rect[1] + 8)) != "stay" or model.screen != "password":
+        raise SystemExit("touch SSID did not open the keyboard")
+    model.handle(("back",))
+    if model.handle(("tap", skip.rect[0] + 4, skip.rect[1] + 4)) != "skip":
+        raise SystemExit("touch skip missed")
+    model.saved.add("Cafe:Lobby")
+    model.secret = ""
+    if model.connect_plan() != [["nmcli", "--wait", "30", "connection", "up", "id", "Cafe:Lobby"]]:
+        raise SystemExit("saved network did not reuse the profile")
+    if model.forget_plan() != [["nmcli", "connection", "delete", "id", "Cafe:Lobby"]]:
+        raise SystemExit("forget plan drifted")
+
+    button = bytearray(56)
+    struct.pack_into("<I", button, 0, SDL_CONTROLLERBUTTONDOWN)
+    button[12] = 0
+    button[13] = 1
+    if decode_sdl_event(bytes(button)) != ("confirm",):
+        raise SystemExit("A button did not decode")
+    button[12] = 11
+    if decode_sdl_event(bytes(button)) != ("move", 0, -1):
+        raise SystemExit("D-pad up did not decode")
+    button[12] = 2
+    if decode_sdl_event(bytes(button)) != ("toggle",):
+        raise SystemExit("X button did not decode")
+    button[12] = 3
+    if decode_sdl_event(bytes(button)) != ("rescan",):
+        raise SystemExit("Y button did not decode")
+    axis = bytearray(56)
+    struct.pack_into("<I", axis, 0, SDL_CONTROLLERAXISMOTION)
+    axis[12] = 1
+    struct.pack_into("<h", axis, 16, -20000)
+    if decode_sdl_event(bytes(axis)) != ("axis", 1, -20000):
+        raise SystemExit("stick axis did not decode")
+    finger = bytearray(56)
+    struct.pack_into("<I", finger, 0, SDL_FINGERDOWN)
+    struct.pack_into("<ff", finger, 24, 0.25, 0.5)
+    if decode_sdl_event(bytes(finger)) != ("finger", 0.25, 0.5):
+        raise SystemExit("touch finger did not decode")
+    mouse = bytearray(56)
+    struct.pack_into("<I", mouse, 0, SDL_MOUSEBUTTONDOWN)
+    struct.pack_into("<I", mouse, 12, 0)
+    mouse[16] = 1
+    struct.pack_into("<ii", mouse, 20, 100, 200)
+    if decode_sdl_event(bytes(mouse)) != ("tap", 100, 200):
+        raise SystemExit("mouse tap did not decode")
+    struct.pack_into("<I", mouse, 12, SDL_TOUCH_MOUSEID)
+    if decode_sdl_event(bytes(mouse)) is not None:
+        raise SystemExit("synthetic touch mouse was handled twice")
+    repeat = AxisRepeat()
+    if repeat.feed_pair(0, -20000, 0.0) != (0, -1):
+        raise SystemExit("stick did not step")
+    if repeat.feed_pair(0, -20000, 0.05) is not None:
+        raise SystemExit("stick repeated too soon")
+    if repeat.feed_pair(0, -20000, 0.2) != (0, -1):
+        raise SystemExit("stick did not repeat")
+    if repeat.feed_pair(0, 0, 0.3) is not None:
+        raise SystemExit("stick release still moved")
+
+    scratch = Path("/tmp/rp6-wifi-self")
+    if scratch.exists():
+        import shutil as _shutil
+
+        _shutil.rmtree(scratch)
+    iface = scratch / "wlp1s0"
+    iface.mkdir(parents=True)
+    (iface / "wireless").write_text("", encoding="utf-8")
+    (scratch / "lo").mkdir()
+    (scratch / "eth0").mkdir()
+    if sysfs_wifi(scratch) != ["wlp1s0"]:
+        raise SystemExit(f"sysfs wifi drifted: {sysfs_wifi(scratch)}")
+
+    class Clock:
+        def __init__(self) -> None:
+            self.now = 0.0
+
+        def __call__(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.now += seconds
+
+    clock = Clock()
+
+    def runner(args: list[str]) -> tuple[int, str]:
+        if "DEVICE,TYPE,STATE" in args:
+            if clock.now < 2:
+                return 1, "NetworkManager is not running"
+            if clock.now < 6:
+                return 0, "wlp1s0:wifi:disconnected\nlo:loopback:unmanaged\n"
+            return 0, "wlp1s0:wifi:connected\nlo:loopback:unmanaged\n"
+        if args[2:3] == ["STATE"]:
+            return 0, ("disconnected\n" if clock.now < 6 else "connected\n")
+        if "NAME,TYPE" in args:
+            return 0, "Home:802-11-wireless\n"
+        return 1, "unexpected"
+    choice = decide_live(scratch, runner, clock.sleep, clock)
+    if choice != "skip:saved":
+        raise SystemExit(f"grace window returned {choice} at {clock.now}")
+    if clock.now > GRACE_SECONDS + NM_WAIT_SECONDS:
+        raise SystemExit("decide waited too long")
+
+    def offline_runner(args: list[str]) -> tuple[int, str]:
+        if "DEVICE,TYPE,STATE" in args:
+            return 0, "wlp1s0:wifi:disconnected\n"
+        if args[2:3] == ["STATE"]:
+            return 0, "disconnected\n"
+        if "NAME,TYPE" in args:
+            return 0, ""
+        return 1, ""
+
+    quick = Clock()
+    if decide_live(scratch, offline_runner, quick.sleep, quick) != "wizard" or quick.now != 0:
+        raise SystemExit("an unsaved offline radio waited")
+    if decide_live(scratch, None, quick.sleep, quick) != "skip:no-nmcli":
+        raise SystemExit("nmcli absence was ignored")
+    empty = scratch / "empty"
+    empty.mkdir()
+    def loop_only(args: list[str]) -> tuple[int, str]:
+        if "DEVICE,TYPE,STATE" in args:
+            return 0, "lo:loopback:unmanaged\n"
+        if args[2:3] == ["STATE"]:
+            return 0, "disconnected\n"
+        return 0, ""
+
+    if decide_live(empty, loop_only, quick.sleep, quick) != "skip:no-device":
+        raise SystemExit("a host without Wi-Fi did not skip")
+
+    here = Path(__file__).resolve().parent
+    session = (here / "rp6-session-user").read_text(encoding="utf-8")
+    if "rp6-wifi-wizard" not in session or "RP6OS_WIFI_SKIP" not in session:
+        raise SystemExit("session script does not launch the wizard")
+    rule = (here / "50-rp6-networkmanager.rules").read_text(encoding="utf-8")
+    if "org.freedesktop.NetworkManager." not in rule or "plugdev" not in rule or "netdev" not in rule:
+        raise SystemExit("polkit rule drifted")
+    if "psk" in rule.lower() or "password" in rule.lower():
+        raise SystemExit("polkit rule mentions a secret")
+    conf = (here / "NetworkManager.conf").read_text(encoding="utf-8")
+    if "wifi.backend=wpa_supplicant" not in conf or "interface-name:lo" not in conf:
+        raise SystemExit("NetworkManager.conf drifted")
+    diag = (here / "rp6-diag").read_text(encoding="utf-8")
+    for needle in (
+        "nmcli general status",
+        "nmcli device status",
+        "nmcli -t -f SSID,SIGNAL,SECURITY device wifi list",
+    ):
+        if needle not in diag:
+            raise SystemExit(f"diag is missing {needle}")
+    if "--show-secrets" in diag:
+        raise SystemExit("diag asks NetworkManager for secrets")
+    print("self-test ok", flush=True)
+
+
+def main(argv: list[str]) -> int:
+    if "--self-test" in argv:
+        self_test()
+        return 0
+    if "--decide" in argv:
+        print(decide_live(), flush=True)
+        return 0
+    return run_ui()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

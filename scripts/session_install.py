@@ -68,17 +68,86 @@ def configure_rc(root: Path) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def enable_boot_service(root: Path, name: str) -> None:
+def enable_runlevel(root: Path, level: str, name: str) -> None:
     script = root / "etc" / "init.d" / name
     if not script.is_file():
         die(f"no /etc/init.d/{name}; refusing to boot without it")
-    boot = root / "etc" / "runlevels" / "boot"
-    if not boot.is_dir():
-        die("root has no OpenRC boot runlevel")
-    link = boot / name
+    directory = root / "etc" / "runlevels" / level
+    if not directory.is_dir():
+        die(f"root has no OpenRC {level} runlevel")
+    link = directory / name
     if link.is_symlink() or link.exists():
         link.unlink()
     link.symlink_to(f"/etc/init.d/{name}")
+
+
+def enable_boot_service(root: Path, name: str) -> None:
+    enable_runlevel(root, "boot", name)
+
+
+def conflicting_service(name: str) -> bool:
+    """Services that would configure wlp1s0 beside NetworkManager.
+
+    net.lo stays. It is the loopback service and does not take the radio.
+    """
+    if name in {"dhcpcd", "wpa_supplicant", "iwd", "wicd", "connmand"}:
+        return True
+    return name.startswith("net.") and name != "net.lo"
+
+
+def disable_conflicting_net(root: Path) -> list[str]:
+    removed: list[str] = []
+    for level in ("sysinit", "boot", "default"):
+        directory = root / "etc" / "runlevels" / level
+        if not directory.is_dir():
+            continue
+        for link in list(directory.iterdir()):
+            if not conflicting_service(link.name):
+                continue
+            link.unlink()
+            removed.append(f"{level}/{link.name}")
+    return removed
+
+
+def polish_polkit(root: Path, directory: Path, rule: Path) -> None:
+    """polkit ignores rules.d unless the directory is private to polkitd."""
+    uid = 0
+    gid = 0
+    passwd = root / "etc" / "passwd"
+    group = root / "etc" / "group"
+    if passwd.is_file():
+        for line in passwd.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":")
+            if parts and parts[0] == "polkitd" and len(parts) > 2 and parts[2].isdigit():
+                uid = int(parts[2])
+    if group.is_file():
+        for line in group.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":")
+            if parts and parts[0] == "polkitd" and len(parts) > 2 and parts[2].isdigit():
+                gid = int(parts[2])
+    os.chown(directory, uid, gid)
+    os.chmod(directory, 0o700)
+    os.chown(rule, uid, gid)
+    os.chmod(rule, 0o644)
+
+
+def configure_network(root: Path) -> None:
+    if not (root / "etc" / "init.d" / "NetworkManager").is_file():
+        die("NetworkManager OpenRC service is missing")
+    disable_conflicting_net(root)
+    enable_runlevel(root, "default", "NetworkManager")
+    if (root / "etc" / "init.d" / "polkit").is_file():
+        enable_runlevel(root, "default", "polkit")
+    conf_dir = root / "etc" / "NetworkManager"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    conf = conf_dir / "NetworkManager.conf"
+    conf.write_bytes((REPO / "boot" / "NetworkManager.conf").read_bytes())
+    conf.chmod(0o644)
+    rules = root / "etc" / "polkit-1" / "rules.d"
+    rules.mkdir(parents=True, exist_ok=True)
+    rule = rules / "50-rp6-networkmanager.rules"
+    rule.write_bytes((REPO / "boot" / "50-rp6-networkmanager.rules").read_bytes())
+    polish_polkit(root, rules, rule)
 
 
 def quiet_tty1(root: Path) -> None:
@@ -138,6 +207,7 @@ def install_files(root: Path) -> None:
         REPO / "scripts" / "fetch_steam_client.py": libexec / "rp6-steam-bootstrap",
         REPO / "scripts" / "fetch_fex_rootfs.py": libexec / "rp6-fetch-fex-rootfs",
         REPO / "boot" / "rp6-turnip-proof": libexec / "rp6-turnip-proof",
+        REPO / "boot" / "rp6-wifi-wizard": libexec / "rp6-wifi-wizard",
     }
     for src, dest in copies.items():
         if not src.is_file():
@@ -171,6 +241,7 @@ def install_files(root: Path) -> None:
     blacklist.chmod(0o644)
     quiet_tty1(root)
     install_wireplumber_profile(root)
+    configure_network(root)
 
 
 def ensure_gamer(root: Path) -> None:
@@ -181,8 +252,12 @@ def ensure_gamer(root: Path) -> None:
             "groupadd -f audio",
             "groupadd -f input",
             "groupadd -f render",
+            "groupadd -f plugdev",
+            "groupadd -f netdev",
             "if ! id gamer >/dev/null 2>&1; then",
-            "  useradd -m -U -G video,audio,input,render -s /bin/bash gamer",
+            "  useradd -m -U -G video,audio,input,render,plugdev,netdev -s /bin/bash gamer",
+            "else",
+            "  usermod -aG video,audio,input,render,plugdev,netdev gamer",
             "fi",
             "passwd -l gamer || true",
             "install -o gamer -g gamer -m 0644 /dev/null /home/gamer/.bash_profile",
@@ -230,6 +305,13 @@ def self_test() -> None:
     proof = REPO / "boot" / "rp6-turnip-proof"
     if not proof.is_file():
         die("boot/rp6-turnip-proof is missing")
+    if not conflicting_service("dhcpcd") or not conflicting_service("net.wlp1s0"):
+        die("a radio service was left beside NetworkManager")
+    if conflicting_service("net.lo") or conflicting_service("NetworkManager"):
+        die("loopback or NetworkManager was treated as a conflict")
+    wizard = REPO / "boot" / "rp6-wifi-wizard"
+    if not wizard.is_file() or "Skip / Continue Offline" not in wizard.read_text(encoding="utf-8"):
+        die("wifi wizard is missing the offline skip")
     print("session-install self-test ok", flush=True)
 
 

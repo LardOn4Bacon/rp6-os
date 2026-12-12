@@ -1,0 +1,9 @@
+// The gamer login is in plugdev and netdev. An active elogind session
+// may scan, add, connect, and forget Wi-Fi without a root prompt.
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.freedesktop.NetworkManager.") == 0 &&
+        subject.active &&
+        (subject.isInGroup("plugdev") || subject.isInGroup("netdev"))) {
+        return "yes";
+    }
+});

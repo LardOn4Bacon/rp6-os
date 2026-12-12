@@ -50,6 +50,10 @@ DEVICE_KEYS = (
     "ALSA_UCM_ATOM",
     "PIPEWIRE_ATOM",
     "WIREPLUMBER_ATOM",
+    "NM_ATOM",
+    "WPA_ATOM",
+    "REGDB_ATOM",
+    "LIBSDL_ATOM",
 )
 
 
@@ -179,6 +183,25 @@ def install(root: Path, binhost: Path) -> None:
             die("alsa-ucm-conf did not install /usr/share/alsa/ucm2")
         if (root / "usr" / "lib" / "systemd" / "systemd").exists():
             die("audio packages pulled systemd as pid 1")
+        nmcli = root / "usr" / "bin" / "nmcli"
+        if not nmcli.is_file() or not os.access(nmcli, os.X_OK):
+            die("NetworkManager did not install /usr/bin/nmcli")
+        if not (root / "etc" / "init.d" / "NetworkManager").is_file():
+            die("NetworkManager did not install an OpenRC service")
+        wpa = root / "usr" / "sbin" / "wpa_supplicant"
+        if not wpa.is_file():
+            wpa = root / "sbin" / "wpa_supplicant"
+        if not wpa.is_file() or not os.access(wpa, os.X_OK):
+            die("wpa_supplicant was not installed")
+        regdb = [
+            root / "lib" / "firmware" / "regulatory.db",
+            root / "usr" / "lib" / "firmware" / "regulatory.db",
+        ]
+        if not any(path.is_file() for path in regdb):
+            die("wireless-regdb did not install regulatory.db")
+        sdl = list((root / "usr").glob("lib*/libSDL2-2.0.so*")) + list((root / "lib").glob("libSDL2-2.0.so*"))
+        if not sdl:
+            die("libsdl2 was not installed")
         passwd = (root / "etc" / "passwd").read_text(encoding="utf-8", errors="replace")
         if not any(line.startswith("messagebus:") for line in passwd.splitlines()):
             die("sys-apps/dbus did not create the messagebus user")
@@ -202,6 +225,10 @@ def self_test() -> None:
         "media-libs/alsa-ucm-conf",
         "media-video/pipewire",
         "media-video/wireplumber",
+        "=net-misc/networkmanager-1.56.1",
+        "net-wireless/wpa_supplicant",
+        "net-wireless/wireless-regdb",
+        "=media-libs/libsdl2-2.32.10",
     ]:
         die(f"device atoms drifted: {atoms}")
     if pins["FEX_ATOM"] in atoms or pins["SWIFTSHADER_ATOM"] in atoms:

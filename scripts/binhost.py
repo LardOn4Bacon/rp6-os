@@ -47,6 +47,10 @@ ENV_KEYS = (
     "ALSA_UCM_ATOM",
     "PIPEWIRE_ATOM",
     "WIREPLUMBER_ATOM",
+    "NM_ATOM",
+    "WPA_ATOM",
+    "REGDB_ATOM",
+    "LIBSDL_ATOM",
     "FEX_ATOM",
     "SWIFTSHADER_ATOM",
     "BINPKG_FORMAT",
@@ -119,6 +123,10 @@ def atoms(pins: dict[str, str]) -> list[str]:
         pins["ALSA_UCM_ATOM"],
         pins["PIPEWIRE_ATOM"],
         pins["WIREPLUMBER_ATOM"],
+        pins["NM_ATOM"],
+        pins["WPA_ATOM"],
+        pins["REGDB_ATOM"],
+        pins["LIBSDL_ATOM"],
         pins["FEX_ATOM"],
     ]
 
@@ -473,6 +481,21 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 "-sofa -loudness",
                 "media-video/wireplumber elogind -systemd -system-service -doc -selinux -test",
                 "media-sound/alsa-utils -bat -doc -ieee1394 -libsamplerate -ncurses -selinux",
+                # elogind session tracking, policykit so gamer can change
+                # Wi-Fi, and nmcli. modemmanager, ppp, bluetooth, and
+                # introspection are the heavy desktop pieces.
+                "net-misc/networkmanager elogind policykit wifi tools nss wext "
+                "-systemd -modemmanager -ppp -bluetooth -introspection -concheck "
+                "-connection-sharing -dhcpcd -dhclient -iwd -iptables -nftables "
+                "-teamd -ovs -ofono -audit -selinux -syslog -resolvconf -test "
+                "-vala -gtk-doc -gnutls",
+                "net-wireless/wpa_supplicant dbus",
+                # Wayland and a game controller. X, ALSA, and Pulse stay off.
+                # custom-cflags keeps the armv8.2-a baseline.
+                "media-libs/libsdl2 custom-cflags wayland gles2 joystick video udev "
+                "-X -opengl -vulkan -alsa -pulseaudio -pipewire -jack -sndio -nas "
+                "-libsamplerate -dbus -kms -sound",
+                "sys-auth/polkit elogind -introspection -gtk -kde -systemd -examples -test",
                 "",
             ]
         ),
@@ -489,6 +512,8 @@ def write_make_conf(root: Path, pins: dict[str, str], *, buildpkg: bool) -> None
                 "media-libs/libdisplay-info ~arm64",
                 "media-video/pipewire ~arm64",
                 "media-video/wireplumber ~arm64",
+                "net-wireless/wpa_supplicant ~arm64",
+                "net-wireless/wireless-regdb ~arm64",
                 "",
             ]
         ),
@@ -1089,6 +1114,14 @@ def self_test() -> None:
     assert pins["ELOGIND_ATOM"] == "sys-auth/elogind"
     assert pins["PAMBASE_ATOM"] == "sys-auth/pambase"
     assert pins["GAMESCOPE_ATOM"] == "=gui-wm/gamescope-3.17.1"
+    assert pins["NM_ATOM"] == "=net-misc/networkmanager-1.56.1"
+    assert pins["WPA_ATOM"] == "net-wireless/wpa_supplicant"
+    assert pins["REGDB_ATOM"] == "net-wireless/wireless-regdb"
+    assert pins["LIBSDL_ATOM"] == "=media-libs/libsdl2-2.32.10"
+    assert pins["NM_ATOM"] in atoms(pins)
+    assert pins["WPA_ATOM"] in atoms(pins)
+    assert pins["REGDB_ATOM"] in atoms(pins)
+    assert pins["LIBSDL_ATOM"] in atoms(pins)
     assert pins["FEX_ATOM"] == "=app-emulation/FEX-2610"
     assert pins["SWIFTSHADER_ATOM"] not in atoms(pins)
     assert "video_cards_lavapipe" in lavapipe_mesa_use(pins)
