@@ -51,6 +51,8 @@ src_configure() {
 	# Defaults of "no" only accept --enable (neon, sse, dbus). Defaults
 	# of "yes" only accept --disable (dynamic, discord). auto accepts both.
 	# --disable-neon would be rejected by qb. NEON stays at its default, off.
+	# Vulkan refuses a build with glslang forced off. The tarball vendors
+	# glslang, so it is baked in instead of linked from the system.
 	./configure \
 		--prefix="${EPREFIX}/usr" \
 		--enable-alsa \
@@ -69,13 +71,12 @@ src_configure() {
 		--enable-wayland \
 		--enable-xmb \
 		--enable-zlib \
+		--enable-builtinglslang \
 		--disable-builtinzlib \
-		--disable-builtinglslang \
 		--disable-cg \
 		--disable-discord \
 		--disable-ffmpeg \
 		--disable-flac \
-		--disable-glslang \
 		--disable-jack \
 		--disable-kms \
 		--disable-pulse \
